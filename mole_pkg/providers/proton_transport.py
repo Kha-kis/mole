@@ -21,6 +21,10 @@ class ProtonTransportProvider(VPNProvider):
     def _natpmp_gateway(self):
         return self.config.get('PROTON_NATPMP_GATEWAY', '10.2.0.1')
 
+    @property
+    def peer_address(self):
+        return '10.2.0.2'
+
     async def _lease_command(self, *args, **kwargs):
         return await async_run_command(*args, **kwargs)
 

@@ -217,7 +217,8 @@ class Mole:
 
     @property
     def _validated_mode(self):
-        return self.config.get('PROTON_RECOVERY_MODE', 'legacy') == 'validated'
+        return (self.config.get('PROTON_CONNECTION_MODE', 'api') == 'provisioned' or
+                self.config.get('PROTON_RECOVERY_MODE', 'legacy') == 'validated')
 
     def _validation_config_digest(self):
         return configuration_digest(self.config)
@@ -798,7 +799,7 @@ class Mole:
             self.state.server_hostname = server['hostname']
             self.state.server_country = server.get('country')
             self.state.server_vip = server['entry_ip']
-            self.state.peer_ip = '10.2.0.2'
+            self.state.peer_ip = self.provider.peer_address
         try:
             if not await self._connect_vpn(old_server_ip):
                 return False

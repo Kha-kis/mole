@@ -1,0 +1,184 @@
+"""Proton runtime using approved local profiles, never account APIs."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import time
+
+from .proton_transport import ProtonTransportProvider
+from ..profiles import (ProfileError, ProfileStore, _atomic, canonical_profile_candidate,
+                        credential_deadline, load_bundle)
+from ..recovery import ApprovedServerPolicy
+
+
+class ProvisionedProtonProvider(ProtonTransportProvider):
+    def __init__(self, config, state):
+        super().__init__(config, state)
+        self.store = ProfileStore(Path(config.proton_profile_dir), os.geteuid())
+        self._selected_server = None
+        self._bundle = None
+        self._recovery_policy = None
+        self._validated_candidates = []
+        self._validated_scope = None
+        self._validated_deadline = 0
+        self._deadlines = {}
+        self._trial_revision = None
+        self.before_recovery_change = None
+
+    @property
+    def name(self):
+        return 'ProtonVPN (provisioned)'
+
+    @property
+    def failover_enabled(self):
+        return self.config.proton_failover_enabled
+
+    @property
+    def peer_address(self):
+        if self._selected_server is None or self._bundle is None:
+            raise ProfileError()
+        record = next(r for r in self._bundle.profiles if r.id == self._selected_server['profile_id'])
+        return record.profile.address.split('/')[0]
+
+    def _policy(self):
+        if self._recovery_policy is None:
+            raise ProfileError()
+        return self._recovery_policy
+
+    @staticmethod
+    def _candidate(bundle, record):
+        return canonical_profile_candidate(dict(source='provisioned', name=record.server_name,
+            hostname=record.hostname, country=record.country, entry_ip=record.profile.endpoint_ip,
+            port=record.profile.endpoint_port, public_key=record.profile.public_key,
+            profile_id=record.id, profile_revision=bundle.revision, profile_digest=record.sha256,
+            credential_public_key=record.credential_public_key, expires_at=record.expires_at))
+
+    def _current(self):
+        current = self.store._optional('current.json')
+        if (not isinstance(current, dict) or set(current) != {'schema', 'revision', 'profile_id', 'generation'} or
+                type(current['schema']) is not int or current['schema'] != 1 or
+                type(current['generation']) is not int or current['generation'] < 1):
+            raise ProfileError()
+        return current
+
+    async def authenticate(self):
+        return await self.prepare_recovery()
+
+    async def prepare_recovery(self):
+        try:
+            now, mono = time.time(), time.monotonic()
+            current = self._current() if self._trial_revision is None else None
+            revision = self._trial_revision or current['revision']
+            bundle = load_bundle(self.store.root, revision, now)
+            with self.store._lock():
+                self.store._clock(now)
+            preferred_id = current['profile_id'] if current else bundle.preferred_id
+            preferred = next((r for r in bundle.profiles if r.id == preferred_id), None)
+            if preferred is None:
+                raise ProfileError()
+            names = self.config.proton_failover_servers if self.failover_enabled else [preferred.server_name]
+            initial = self.config.get('PROTON_SERVER', '').strip() or preferred.server_name
+            if initial not in names:
+                raise ProfileError()
+            candidates = []
+            for record in bundle.profiles:
+                if record.server_name not in names or record.expires_at <= now:
+                    continue
+                if self.config.port_forward and not (record.p2p and record.natpmp):
+                    continue
+                identity = record.credential_public_key
+                self._deadlines[identity] = credential_deadline(record.expires_at, now, mono,
+                                                               self._deadlines.get(identity))
+                if self._deadlines[identity] > mono:
+                    candidates.append(self._candidate(bundle, record))
+            if not candidates:
+                raise ProfileError('profile_expired')
+            scope = hashlib.sha256(json.dumps(dict(revision=revision, candidates=candidates,
+                preferred=preferred_id), sort_keys=True).encode()).hexdigest()
+            if self.before_recovery_change is not None:
+                await self.before_recovery_change(candidates, scope)
+            if self._recovery_policy is None or self._recovery_policy.names != names:
+                self._recovery_policy = ApprovedServerPolicy(names, initial, self.config.proton_failover_cooldown)
+            self._bundle = bundle
+            self._validated_candidates = candidates
+            self._validated_scope = scope
+            self._validated_deadline = max(self._deadlines[c['credential_public_key']] for c in candidates)
+            self.state.discovery_source = 'provisioned'
+            self.state.cache_age_seconds = None
+            self.state.recovery_reason = 'none'
+            return True
+        except (ValueError, OSError, TypeError, KeyError):
+            if self.before_recovery_change is not None:
+                await self.before_recovery_change([], None)
+            self._validated_candidates = []
+            self._validated_scope = None
+            self._validated_deadline = 0
+            self._selected_server = None
+            self.state.recovery_reason = 'profile_invalid'
+            return False
+
+    def authorization_current(self, candidate):
+        try:
+            now = time.time()
+            checked = canonical_profile_candidate(dict(candidate))
+            if (self._bundle is None or checked not in self._validated_candidates or
+                    checked['profile_revision'] != self._bundle.revision or checked['expires_at'] <= now or
+                    time.monotonic() >= self._deadlines.get(checked['credential_public_key'], 0)):
+                return False
+            current_revision = self._trial_revision or self._current()['revision']
+            if current_revision != self._bundle.revision:
+                return False
+            bundle = load_bundle(self.store.root, current_revision, now)
+            with self.store._lock():
+                self.store._clock(now)
+            return any(self._candidate(bundle, r) == checked for r in bundle.profiles)
+        except (ValueError, OSError, KeyError, TypeError):
+            return False
+
+    async def get_server(self):
+        if not self._validated_candidates or self._recovery_policy is None:
+            return False
+        for candidate in self._policy().candidates(self._validated_candidates, time.monotonic()):
+            if self.authorization_current(candidate):
+                self._selected_server = dict(candidate)
+                return True
+        return False
+
+    async def restore_server(self, previous):
+        if self.authorization_current(previous):
+            self._selected_server = dict(previous)
+            return True
+        return False
+
+    def record_server_failure(self, reason):
+        if self._selected_server is not None:
+            self._policy().failed(self._selected_server['entry_ip'], time.monotonic())
+
+    def record_server_success(self):
+        if self._selected_server is not None:
+            self._policy().succeeded(self._selected_server['entry_ip'])
+
+    async def register_wireguard(self):
+        try:
+            selected = self._selected_server
+            if selected is None or not self.authorization_current(selected):
+                return False
+            record = next(r for r in self._bundle.profiles if r.id == selected['profile_id'])
+            profile = record.profile
+            lines = ['[Interface]', 'PrivateKey = ' + profile.private_key,
+                     'Address = ' + profile.address]
+            if self.config.wg_dns_in_conf:
+                dns = self.config.dot_bind if self.config.dot_enabled else self._natpmp_gateway
+                lines.append('DNS = ' + dns)
+            lines.extend(['', '[Peer]', 'PublicKey = ' + profile.public_key,
+                          'Endpoint = ' + profile.endpoint_ip + ':51820',
+                          'AllowedIPs = 0.0.0.0/0', 'PersistentKeepalive = 25', ''])
+            _atomic(Path(self.config.wg_conf), '\n'.join(lines).encode(), os.geteuid())
+            if not self.state.tunnel_ready:
+                self.state.peer_ip = profile.address.split('/')[0]
+                self.state.server_ip = self.state.server_vip = profile.endpoint_ip
+                self.state.server_hostname = record.hostname
+                self.state.server_country = record.country
+            return True
+        except (ValueError, OSError, KeyError, StopIteration):
+            return False
