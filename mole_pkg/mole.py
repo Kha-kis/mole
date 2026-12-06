@@ -23,7 +23,8 @@ from .constants import DEFAULT_CONFIG_FILE
 from .network import async_setup_namespace, async_disconnect_vpn, async_allow_vpn_server_ip, ValidationGate
 from .validation import (Attempt, ExitValidator, AuthorizationDenied, configuration_digest,
                          ValidationStageError, VALIDATION_STAGES)
-from .providers import PIAProvider, ProtonProvider
+from .providers import PIAProvider
+from .providers.proton_transport import ProtonTransportProvider
 from .services import QBittorrentClient
 from .utils import (
     VPNState,
@@ -48,10 +49,15 @@ from .utils import (
 
 def get_vpn_provider(config: Config, state: VPNState) -> VPNProvider:
     """Factory function to get VPN provider"""
+    if config.vpn_provider.lower() in ('proton', 'protonvpn'):
+        mode = getattr(config, 'proton_connection_mode', 'api')
+        if mode == 'provisioned':
+            from .providers.proton_profiles import ProvisionedProtonProvider
+            return ProvisionedProtonProvider(config, state)
+        from .providers.proton import ProtonProvider
+        return ProtonProvider(config, state)
     providers = {
         "pia": PIAProvider,
-        "proton": ProtonProvider,
-        "protonvpn": ProtonProvider,
     }
 
     provider_name = config.vpn_provider.lower()
@@ -240,8 +246,8 @@ class Mole:
         attempt = getattr(self, '_validation_attempt', None)
         if attempt is None:
             return
-        identity = ProtonProvider.candidate_identity(attempt.candidate)
-        eligible = any(ProtonProvider.candidate_identity(c) == identity for c in candidates)
+        identity = ProtonTransportProvider.candidate_identity(attempt.candidate)
+        eligible = any(ProtonTransportProvider.candidate_identity(c) == identity for c in candidates)
         if scope != getattr(self.provider, '_validated_scope', None) or not eligible:
             # Drain the only refresh owner and close before publishing a new
             # pool/rejection. Its in-flight grant cannot overtake invalidation.
@@ -251,7 +257,7 @@ class Mole:
 
     async def _reconcile_current_permission(self):
         attempt = getattr(self, '_validation_attempt', None)
-        if attempt is not None and not cast(ProtonProvider, self.provider).authorization_current(attempt.candidate):
+        if attempt is not None and not cast(ProtonTransportProvider, self.provider).authorization_current(attempt.candidate):
             await self._stop_validation()
             self.state.connected = self.state.tunnel_ready = False
             self.state.tunnel_deadline = 0
@@ -261,7 +267,7 @@ class Mole:
         gate, validator = self._validation_gate, self._validator
         if gate is None or validator is None:
             raise RuntimeError('validated recovery was not prepared')
-        server = cast(ProtonProvider, self.provider)._selected_server
+        server = cast(ProtonTransportProvider, self.provider)._selected_server
         if server is None:
             raise RuntimeError('validated candidate unavailable')
         deadline = time.monotonic() + 20
@@ -296,7 +302,7 @@ class Mole:
         self._validation_failure = None
         attempt = self._validation_attempt
         gate, validator = self._validation_gate, self._validator
-        provider = cast(ProtonProvider, self.provider)
+        provider = cast(ProtonTransportProvider, self.provider)
         deadline = min(time.monotonic() + 20, deadline) if deadline is not None else time.monotonic() + 20
         stage = 'identity'
         try:
@@ -753,7 +759,7 @@ class Mole:
         self._recovery_not_before = time.monotonic() + delay
         self._recovery_exhaustions = count + 1
         if self._validated_mode:
-            policy = cast(ProtonProvider, self.provider)._policy()
+            policy = cast(ProtonTransportProvider, self.provider)._policy()
             earliest = policy.next_eligible_at(policy._resolved, time.monotonic())
             if earliest is not None and earliest > time.monotonic():
                 self._recovery_not_before = max(self._recovery_not_before, earliest)
@@ -769,7 +775,7 @@ class Mole:
             self._mapping_recovered = False
             self._recovery_not_before = 0
             self._recovery_exhaustions = 0
-            if not isinstance(self.provider, ProtonProvider) and self.state.port_expires:
+            if not isinstance(self.provider, ProtonTransportProvider) and self.state.port_expires:
                 expiry = self.state.port_expires
                 remaining = (expiry - datetime.now(expiry.tzinfo)).total_seconds()
                 self.state.port_deadline = time.monotonic() + max(0, min(remaining, self.config.keepalive_interval * 2))
@@ -786,7 +792,7 @@ class Mole:
         if not await self.provider.register_wireguard():
             return False
         self._connecting = True
-        if isinstance(self.provider, ProtonProvider):
+        if isinstance(self.provider, ProtonTransportProvider):
             server = self.provider._selected_server
             self.state.server_ip = server['entry_ip']
             self.state.server_hostname = server['hostname']
@@ -801,14 +807,14 @@ class Mole:
         if self.config.port_forward:
             self._mapping_result(await self.provider.setup_port_forward())
         self._start_torrent_sync(retry=True)
-        if isinstance(self.provider, ProtonProvider):
+        if isinstance(self.provider, ProtonTransportProvider):
             self._installed_server = dict(self.provider._selected_server)
             atomic_write_state(Path(self.config.state_dir), 'server_name',
                                self._installed_server['name'])
         return True
 
     async def _recover_candidates(self, reason):
-        proton = isinstance(self.provider, ProtonProvider)
+        proton = isinstance(self.provider, ProtonTransportProvider)
         enabled = proton and self.provider.failover_enabled
         limit = self.config.proton_failover_max_attempts if enabled else 1
         installed = getattr(self, '_installed_server', None) or (self.provider._selected_server if proton else None)
@@ -865,7 +871,7 @@ class Mole:
         if self._validated_mode:
             attempt, gate = getattr(self, '_validation_attempt', None), self._validation_gate
             still_verified = bool(still_verified and attempt is not None and gate is not None and
-                cast(ProtonProvider, self.provider).authorization_current(attempt.candidate) and
+                cast(ProtonTransportProvider, self.provider).authorization_current(attempt.candidate) and
                 await gate.verify_open(attempt))
         if still_verified:
             self._defer_recovery()
@@ -906,8 +912,8 @@ class Mole:
             # Step 1: Authenticate
             if self._validated_mode:
                 self._cycle_deadline = time.monotonic() + self.config.proton_recovery_cycle_timeout
-                cast(ProtonProvider, self.provider).before_recovery_change = self._before_recovery_change
-            prepare = cast(ProtonProvider, self.provider).prepare_recovery if self._validated_mode else self.provider.authenticate
+                cast(ProtonTransportProvider, self.provider).before_recovery_change = self._before_recovery_change
+            prepare = cast(ProtonTransportProvider, self.provider).prepare_recovery if self._validated_mode else self.provider.authenticate
             if not await prepare():
                 if self._validated_mode:
                     await self._reconcile_current_permission()
@@ -1106,7 +1112,7 @@ class Mole:
         if self._validated_mode and (not getattr(self.state, 'gate_open', False) or
                                     time.monotonic() >= getattr(self.state, 'authorization_deadline', 0)):
             return False
-        if isinstance(self.provider, ProtonProvider):
+        if isinstance(self.provider, ProtonTransportProvider):
             # A failed HTTPS probe must not starve the installed peer's short lease.
             return self._installed_tunnel_current()
         return self.state.connected
@@ -1133,7 +1139,7 @@ class Mole:
 
         while not self.shutdown_event.is_set():
             try:
-                if self._can_maintain_forwarding() and isinstance(self.provider, ProtonProvider):
+                if self._can_maintain_forwarding() and isinstance(self.provider, ProtonTransportProvider):
                     next_refresh = min(next_refresh, loop.time() +
                                        self.provider.port_refresh_delay(self.config.keepalive_interval))
                 # Notice a newly established short lease while initial client
@@ -1155,7 +1161,7 @@ class Mole:
                         continue
                     recovery_due = self._mapping_result(refresh_ok)
                     delay = self.config.keepalive_interval
-                    if isinstance(self.provider, ProtonProvider):
+                    if isinstance(self.provider, ProtonTransportProvider):
                         delay = self.provider.port_refresh_delay(delay)
                     next_refresh = loop.time() + delay
                     if refresh_ok and self.torrent and self.state.connected:

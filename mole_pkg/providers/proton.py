@@ -25,6 +25,7 @@ except ImportError:
     ProtonAPISession = None
 
 from ..config import Config, validate_proton_client_version
+from .proton_transport import ProtonTransportProvider
 from ..recovery import ApprovedServerPolicy
 from ..utils import (
     VPNProvider,
@@ -194,7 +195,7 @@ class ProtonSessionWrapper:
         return self._session.api_request(endpoint, jsondata=data, method=method)
 
 
-class ProtonProvider(VPNProvider):
+class ProtonProvider(ProtonTransportProvider):
     """ProtonVPN provider using official Proton API"""
 
     def __init__(self, config: Config, state: VPNState):
@@ -1045,118 +1046,8 @@ class ProtonProvider(VPNProvider):
             log.error(f"WireGuard config error: {sanitize_for_log(str(e))}")
             return False
 
-    def _load_saved_port(self) -> Optional[int]:
-        """Load saved port from state if available"""
-        try:
-            port_file = Path(self.config.state_dir) / "port"
-            if port_file.exists():
-                return int(port_file.read_text().strip())
-        except Exception:
-            pass
-        return None
+    async def _lease_command(self, *args, **kwargs):
+        return await async_run_command(*args, **kwargs)
 
-    async def setup_port_forward(self) -> bool:
-        """Setup port forwarding using NAT-PMP.
-
-        NAT-PMP assigns ports dynamically, but we track the last assigned port
-        to help users identify if their port changed after a reconnection.
-        """
-        if not self.config.port_forward:
-            log.info("Port forwarding disabled")
-            return True
-
-        log.info("Setting up port forwarding via NAT-PMP...")
-
-        # Check if natpmpc is installed
-        result = await async_run_command(["which", "natpmpc"], timeout=10)
-        if result.returncode != 0:
-            log.error("natpmpc not installed. Install with: apt install natpmpc")
-            return False
-
-        return await self._renew_port_mappings()
-
-    async def _request_port_mapping(self, protocol: str):
-        started = time.monotonic()
-        result = await async_run_in_netns([
-            "natpmpc", "-a", "1", "0", protocol, "60", "-g", self._natpmp_gateway
-        ], self.config.netns, timeout=10)
-        if result.returncode != 0:
-            log.warning(f"NAT-PMP {protocol.upper()} request failed")
-            return None
-
-        match = re.search(
-            r"^Mapped public port (\d+) protocol " + protocol.upper()
-            + r" to local port \d+ lifetime (\d+)\s*$",
-            result.stdout, re.MULTILINE,
-        )
-        if not match:
-            log.warning(f"Invalid NAT-PMP {protocol.upper()} mapping response")
-            return None
-        port, lifetime = map(int, match.groups())
-        if not 1 <= port <= 65535 or lifetime <= 0:
-            log.warning(f"Invalid NAT-PMP {protocol.upper()} port or lifetime")
-            return None
-        return port, started + lifetime
-
-    def forwarding_valid(self) -> bool:
-        valid = bool(self.state.port and self.state.port_deadline > time.monotonic())
-        self.state.forwarding_ready = valid
-        return valid
-
-    def port_refresh_delay(self, configured: float) -> float:
-        remaining = self.state.port_deadline - time.monotonic()
-        if remaining <= 0:
-            self.state.forwarding_ready = False
-            return min(configured, 5)
-        return min(configured, 45, max(.1, remaining / 2))
-
-    async def _renew_port_mappings(self) -> bool:
-        generation = self.state.generation
-        if self._mapping_lock is None:
-            self._mapping_lock = asyncio.Lock()
-        async with self._mapping_lock:
-            if generation != self.state.generation:
-                return False
-            return await self._renew_locked(generation)
-
-    async def _renew_locked(self, generation: int) -> bool:
-        try:
-            udp = await self._request_port_mapping("udp")
-            if udp is None:
-                return False
-            tcp = await self._request_port_mapping("tcp")
-            if tcp is None:
-                return False
-
-            deadline = min(udp[1], tcp[1])
-            if generation != self.state.generation or deadline <= time.monotonic():
-                return False
-            if udp[0] != tcp[0]:
-                log.warning(f"NAT-PMP protocol port mismatch: UDP={udp[0]}, TCP={tcp[0]}")
-                return False
-
-            # Proton may assign a new port after a lease expires, even without reconnecting.
-            port = udp[0]
-            previous_port = self.state.port or self._load_saved_port()
-            secure_write_file(Path(self.config.state_dir) / "port", str(port))
-            self.state.port = port
-            if previous_port != port:
-                self.state.client_ready = False
-            self.state.port_deadline = deadline
-            self.state.port_expires = datetime.now() + timedelta(seconds=deadline - time.monotonic())
-            self.state.forwarding_ready = True
-            if previous_port != port:
-                log.info(f"NAT-PMP forwarded port changed: {previous_port} -> {port}")
-            return True
-        except Exception:
-            self.forwarding_valid()
-            log.warning("NAT-PMP mapping renewal failed or timed out")
-            return False
-
-    async def refresh_port_forward(self) -> bool:
-        """Refresh NAT-PMP port mapping (must be called every ~45 seconds)"""
-        if not self.config.port_forward:
-            return True
-
-        self.forwarding_valid()
-        return await self._renew_port_mappings()
+    async def _lease_in_netns(self, *args, **kwargs):
+        return await async_run_in_netns(*args, **kwargs)
