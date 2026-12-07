@@ -23,7 +23,8 @@ from .constants import DEFAULT_CONFIG_FILE
 from .network import async_setup_namespace, async_disconnect_vpn, async_allow_vpn_server_ip, ValidationGate
 from .validation import (Attempt, ExitValidator, AuthorizationDenied, configuration_digest,
                          ValidationStageError, VALIDATION_STAGES)
-from .providers import PIAProvider, ProtonProvider
+from .providers import PIAProvider
+from .providers.proton_transport import ProtonTransportProvider
 from .services import QBittorrentClient
 from .utils import (
     VPNState,
@@ -48,10 +49,15 @@ from .utils import (
 
 def get_vpn_provider(config: Config, state: VPNState) -> VPNProvider:
     """Factory function to get VPN provider"""
+    if config.vpn_provider.lower() in ('proton', 'protonvpn'):
+        mode = getattr(config, 'proton_connection_mode', 'api')
+        if mode == 'provisioned':
+            from .providers.proton_profiles import ProvisionedProtonProvider
+            return ProvisionedProtonProvider(config, state)
+        from .providers.proton import ProtonProvider
+        return ProtonProvider(config, state)
     providers = {
         "pia": PIAProvider,
-        "proton": ProtonProvider,
-        "protonvpn": ProtonProvider,
     }
 
     provider_name = config.vpn_provider.lower()
@@ -85,7 +91,9 @@ class Mole:
         self.config_path = config_path
         self.config = Config(config_path)
         self.state = VPNState()
-        self.state.recovery_mode = self.config.proton_recovery_mode
+        self.state.recovery_mode = 'validated' if self._validated_mode else self.config.proton_recovery_mode
+        self.state.connection_mode = (self.config.proton_connection_mode
+                                      if self.config.vpn_provider.lower() in ('proton', 'protonvpn') else 'api')
         self.state.forwarding_required = self.config.port_forward
         self.state.client_required = self.config.torrent_client.lower() not in ('none', 'disabled', '')
         self.provider = get_vpn_provider(self.config, self.state)
@@ -115,6 +123,8 @@ class Mole:
         self._dns_proc_identity: Optional[str] = None
         self._candidate_deadline = 0.0
         self._cycle_deadline = 0.0
+        self._profile_validity_task = None
+        self._profile_warnings = set()
 
         # Subprocess handles for services running in namespace
         self._dns_proc: Optional[subprocess.Popen] = None
@@ -154,6 +164,8 @@ class Mole:
             gate = ValidationGate(self.config.netns, subnet)
             self._validation_gate = gate
             self._validator = ExitValidator(self.config, gate)
+            if self._profile_mode:
+                await self._validator.describe_profiles(self._validation_config_digest(), time.monotonic() + 20)
             namespaces = await async_run_command(['ip', 'netns', 'list'], 5)
             if self.config.netns in [line.split()[0] for line in namespaces.stdout.splitlines() if line.split()]:
                 await gate.check_support(root)
@@ -175,9 +187,17 @@ class Mole:
         # Lease maintenance must already run while initial client updates retry.
         self._keepalive_task = asyncio.create_task(self._keepalive_loop())
 
-        # Initial VPN setup
-        if not await self._full_renewal():
+        pending = self.provider.store.read_activation() if self._profile_mode else None
+        if pending is not None and pending.phase == 'trial':
+            self.provider.store.finish_activation(pending, False, pending.previous_profile_id, 'interrupted')
+            pending = None
+        # Initial setup never inherits an interrupted trial's permission.
+        initial_ready = (await self._activate_profile_bundle(pending) if pending is not None
+                         else await self._full_renewal())
+        if not initial_ready:
             log.error("Initial setup failed, will retry...")
+        if self._profile_mode:
+            self._profile_validity_task = asyncio.create_task(self._profile_validity_loop())
 
         # Start background tasks
         self._watchdog_task = asyncio.create_task(self._watchdog_loop())
@@ -210,8 +230,14 @@ class Mole:
         self.shutdown_event.set()
 
     @property
+    def _profile_mode(self):
+        return (self.config.vpn_provider.lower() in ('proton', 'protonvpn') and
+                self.config.get('PROTON_CONNECTION_MODE', 'api') == 'provisioned')
+
+    @property
     def _validated_mode(self):
-        return self.config.get('PROTON_RECOVERY_MODE', 'legacy') == 'validated'
+        return (self._profile_mode or
+                self.config.get('PROTON_RECOVERY_MODE', 'legacy') == 'validated')
 
     def _validation_config_digest(self):
         return configuration_digest(self.config)
@@ -240,8 +266,8 @@ class Mole:
         attempt = getattr(self, '_validation_attempt', None)
         if attempt is None:
             return
-        identity = ProtonProvider.candidate_identity(attempt.candidate)
-        eligible = any(ProtonProvider.candidate_identity(c) == identity for c in candidates)
+        identity = ProtonTransportProvider.candidate_identity(attempt.candidate)
+        eligible = any(ProtonTransportProvider.candidate_identity(c) == identity for c in candidates)
         if scope != getattr(self.provider, '_validated_scope', None) or not eligible:
             # Drain the only refresh owner and close before publishing a new
             # pool/rejection. Its in-flight grant cannot overtake invalidation.
@@ -251,24 +277,33 @@ class Mole:
 
     async def _reconcile_current_permission(self):
         attempt = getattr(self, '_validation_attempt', None)
-        if attempt is not None and not cast(ProtonProvider, self.provider).authorization_current(attempt.candidate):
+        if attempt is not None and not cast(ProtonTransportProvider, self.provider).authorization_current(attempt.candidate):
             await self._stop_validation()
             self.state.connected = self.state.tunnel_ready = False
             self.state.tunnel_deadline = 0
 
     async def _begin_validated_attempt(self):
+        profile_revision = None
+        if self._profile_mode:
+            if self._validator is None:
+                raise RuntimeError('profile validator unavailable')
+            profile_revision = await self._validator.describe_profiles(
+                self._validation_config_digest(), time.monotonic() + 20)
         await self._stop_validation()
         gate, validator = self._validation_gate, self._validator
         if gate is None or validator is None:
             raise RuntimeError('validated recovery was not prepared')
-        server = cast(ProtonProvider, self.provider)._selected_server
+        server = cast(ProtonTransportProvider, self.provider)._selected_server
         if server is None:
             raise RuntimeError('validated candidate unavailable')
         deadline = time.monotonic() + 20
-        revision = await validator.describe(self._validation_config_digest(), deadline)
+        revision = profile_revision or await validator.describe(self._validation_config_digest(), deadline)
+        credential_limit = (self.provider._deadlines.get(server['credential_public_key'])
+                            if self._profile_mode else None)
         attempt = Attempt(_process_identity(os.getpid()), self.state.generation,
                           secrets.token_hex(32), server,
-                          revision, getattr(self, '_candidate_deadline', 0) or time.monotonic() + 90)
+                          revision, getattr(self, '_candidate_deadline', 0) or time.monotonic() + 90,
+                          credential_deadline=credential_limit)
         await gate.quarantine(attempt)
         self._validation_attempt = attempt
 
@@ -296,7 +331,7 @@ class Mole:
         self._validation_failure = None
         attempt = self._validation_attempt
         gate, validator = self._validation_gate, self._validator
-        provider = cast(ProtonProvider, self.provider)
+        provider = cast(ProtonTransportProvider, self.provider)
         deadline = min(time.monotonic() + 20, deadline) if deadline is not None else time.monotonic() + 20
         stage = 'identity'
         try:
@@ -305,7 +340,10 @@ class Mole:
                     not provider.authorization_current(attempt.candidate)):
                 raise RuntimeError('stale validation identity')
             stage = 'policy'
-            revision = await validator.describe(self._validation_config_digest(), deadline)
+            if self._profile_mode and not await self._enforce_profile_validity():
+                raise RuntimeError('profile validity lost')
+            describe = validator.describe_profiles if self._profile_mode else validator.describe
+            revision = await describe(self._validation_config_digest(), deadline)
             if revision != attempt.policy_revision:
                 raise RuntimeError('authorization policy changed')
             stage = 'round'
@@ -419,6 +457,48 @@ class Mole:
             await self._check_dns_health()
             await asyncio.sleep(max(0, started + 30 - time.monotonic()))
 
+    async def _enforce_profile_validity(self) -> bool:
+        if not self._profile_mode:
+            return True
+        attempt = getattr(self, '_validation_attempt', None)
+        candidate = attempt.candidate if attempt is not None else self.provider._selected_server
+        now, mono = time.time(), time.monotonic()
+        status = 'invalid'
+        if candidate is not None:
+            expiry = candidate['expires_at']
+            limit = self.provider._deadlines.get(candidate['credential_public_key'], 0)
+            self.state.profile_id = candidate['profile_id']
+            self.state.profile_revision = candidate['profile_revision']
+            self.state.credential_expires_at = expiry
+            self.state.credential_deadline = limit
+            if now >= expiry or mono >= limit:
+                status = 'expired'
+            elif self.provider.authorization_current(candidate):
+                status = 'expiring' if expiry - now <= 30 * 86400 else 'valid'
+                threshold = next((days for days in (1, 7, 14, 30) if expiry - now <= days * 86400), None)
+                warning = (candidate['credential_public_key'], threshold)
+                if threshold is not None and warning not in self._profile_warnings:
+                    self._profile_warnings.add(warning)
+                    log.warning('Profile credentials expire within %s day(s)', threshold)
+        self.state.credential_status = status
+        if status in ('valid', 'expiring'):
+            return True
+        if attempt is None and self._validation_gate is not None:
+            await self._validation_gate.quarantine(None)
+        await self._stop_validation()
+        self.state.connected = self.state.tunnel_ready = self.state.forwarding_ready = self.state.client_ready = False
+        self.state.tunnel_deadline = self.state.port_deadline = 0
+        self.state.recovery_reason = 'profile_expired' if status == 'expired' else 'profile_invalid'
+        self.state.last_error = self.state.recovery_reason
+        self._publish_readiness()
+        return False
+
+    async def _profile_validity_loop(self):
+        while not self.shutdown_event.is_set():
+            await asyncio.sleep(1)
+            if not self._connecting and not await self._enforce_profile_validity():
+                await self._full_renewal('profile_validity')
+
     def _configured_resolvers(self):
         path = Path('/etc/netns') / self.config.netns / 'resolv.conf'
         servers = []
@@ -506,16 +586,28 @@ class Mole:
             pass
 
     async def _check_dns_health(self):
+        generation = self.state.generation
         if (not getattr(self.state, 'authorization_ready', False) or
                 not getattr(self.state, 'gate_open', False) or
                 time.monotonic() >= getattr(self.state, 'authorization_deadline', 0)):
             self.state.dns_ready = None
+            self.state.dns_deadline = 0
+            self.state.dns_generation = None
             return False
         ready = await self._probe_dns()
-        if not ready and await self._repair_dns_worker():
-            ready = await self._probe_dns()
+        if generation != self.state.generation:
+            return False
+        if not ready:
+            repaired = await self._repair_dns_worker()
+            if generation != self.state.generation:
+                return False
+            if repaired:
+                ready = await self._probe_dns()
+        if generation != self.state.generation:
+            return False
         self.state.dns_ready = bool(ready)
         self.state.dns_deadline = time.monotonic() + 65 if ready else 0
+        self.state.dns_generation = generation
         if not ready:
             self.state.recovery_reason = 'dns_failed'
         self._publish_readiness()
@@ -685,6 +777,7 @@ class Mole:
             getattr(self, '_mapping_recovery_task', None),
             getattr(self, '_renewal_task', None),
             getattr(self, '_listener_task', None),
+            getattr(self, '_profile_validity_task', None),
         ) if task is not None]
         for task in tasks:
             task.cancel()
@@ -753,8 +846,10 @@ class Mole:
         self._recovery_not_before = time.monotonic() + delay
         self._recovery_exhaustions = count + 1
         if self._validated_mode:
-            policy = cast(ProtonProvider, self.provider)._policy()
-            earliest = policy.next_eligible_at(policy._resolved, time.monotonic())
+            policy = getattr(self.provider, '_recovery_policy', None)
+            if policy is None and not self._profile_mode:
+                policy = cast(ProtonTransportProvider, self.provider)._policy()
+            earliest = policy.next_eligible_at(policy._resolved, time.monotonic()) if policy is not None else None
             if earliest is not None and earliest > time.monotonic():
                 self._recovery_not_before = max(self._recovery_not_before, earliest)
                 scheduling_reason = 'pool_cooldown'
@@ -769,7 +864,7 @@ class Mole:
             self._mapping_recovered = False
             self._recovery_not_before = 0
             self._recovery_exhaustions = 0
-            if not isinstance(self.provider, ProtonProvider) and self.state.port_expires:
+            if not isinstance(self.provider, ProtonTransportProvider) and self.state.port_expires:
                 expiry = self.state.port_expires
                 remaining = (expiry - datetime.now(expiry.tzinfo)).total_seconds()
                 self.state.port_deadline = time.monotonic() + max(0, min(remaining, self.config.keepalive_interval * 2))
@@ -786,13 +881,13 @@ class Mole:
         if not await self.provider.register_wireguard():
             return False
         self._connecting = True
-        if isinstance(self.provider, ProtonProvider):
+        if isinstance(self.provider, ProtonTransportProvider):
             server = self.provider._selected_server
             self.state.server_ip = server['entry_ip']
             self.state.server_hostname = server['hostname']
             self.state.server_country = server.get('country')
             self.state.server_vip = server['entry_ip']
-            self.state.peer_ip = '10.2.0.2'
+            self.state.peer_ip = self.provider.peer_address
         try:
             if not await self._connect_vpn(old_server_ip):
                 return False
@@ -801,14 +896,14 @@ class Mole:
         if self.config.port_forward:
             self._mapping_result(await self.provider.setup_port_forward())
         self._start_torrent_sync(retry=True)
-        if isinstance(self.provider, ProtonProvider):
+        if isinstance(self.provider, ProtonTransportProvider):
             self._installed_server = dict(self.provider._selected_server)
             atomic_write_state(Path(self.config.state_dir), 'server_name',
                                self._installed_server['name'])
         return True
 
     async def _recover_candidates(self, reason):
-        proton = isinstance(self.provider, ProtonProvider)
+        proton = isinstance(self.provider, ProtonTransportProvider)
         enabled = proton and self.provider.failover_enabled
         limit = self.config.proton_failover_max_attempts if enabled else 1
         installed = getattr(self, '_installed_server', None) or (self.provider._selected_server if proton else None)
@@ -865,7 +960,7 @@ class Mole:
         if self._validated_mode:
             attempt, gate = getattr(self, '_validation_attempt', None), self._validation_gate
             still_verified = bool(still_verified and attempt is not None and gate is not None and
-                cast(ProtonProvider, self.provider).authorization_current(attempt.candidate) and
+                cast(ProtonTransportProvider, self.provider).authorization_current(attempt.candidate) and
                 await gate.verify_open(attempt))
         if still_verified:
             self._defer_recovery()
@@ -906,12 +1001,12 @@ class Mole:
             # Step 1: Authenticate
             if self._validated_mode:
                 self._cycle_deadline = time.monotonic() + self.config.proton_recovery_cycle_timeout
-                cast(ProtonProvider, self.provider).before_recovery_change = self._before_recovery_change
-            prepare = cast(ProtonProvider, self.provider).prepare_recovery if self._validated_mode else self.provider.authenticate
+                cast(ProtonTransportProvider, self.provider).before_recovery_change = self._before_recovery_change
+            prepare = cast(ProtonTransportProvider, self.provider).prepare_recovery if self._validated_mode else self.provider.authenticate
             if not await prepare():
                 if self._validated_mode:
                     await self._reconcile_current_permission()
-                self.state.last_error = 'authentication_failed'
+                self.state.last_error = self.state.recovery_reason if self._profile_mode else 'authentication_failed'
                 self._defer_recovery()
                 return False
 
@@ -972,6 +1067,9 @@ class Mole:
         self.state.connected = self.state.tunnel_ready = self.state.forwarding_ready = self.state.client_ready = False
         self.state.tunnel_deadline = self.state.port_deadline = 0
         self.state.last_error = 'connecting'
+        self.state.dns_ready = False
+        self.state.dns_deadline = 0
+        self.state.dns_generation = None
         self.state.recovery_reason = 'connecting'
         self._publish_readiness()
         if self._validated_mode:
@@ -1106,7 +1204,7 @@ class Mole:
         if self._validated_mode and (not getattr(self.state, 'gate_open', False) or
                                     time.monotonic() >= getattr(self.state, 'authorization_deadline', 0)):
             return False
-        if isinstance(self.provider, ProtonProvider):
+        if isinstance(self.provider, ProtonTransportProvider):
             # A failed HTTPS probe must not starve the installed peer's short lease.
             return self._installed_tunnel_current()
         return self.state.connected
@@ -1133,7 +1231,7 @@ class Mole:
 
         while not self.shutdown_event.is_set():
             try:
-                if self._can_maintain_forwarding() and isinstance(self.provider, ProtonProvider):
+                if self._can_maintain_forwarding() and isinstance(self.provider, ProtonTransportProvider):
                     next_refresh = min(next_refresh, loop.time() +
                                        self.provider.port_refresh_delay(self.config.keepalive_interval))
                 # Notice a newly established short lease while initial client
@@ -1155,7 +1253,7 @@ class Mole:
                         continue
                     recovery_due = self._mapping_result(refresh_ok)
                     delay = self.config.keepalive_interval
-                    if isinstance(self.provider, ProtonProvider):
+                    if isinstance(self.provider, ProtonTransportProvider):
                         delay = self.provider.port_refresh_delay(delay)
                     next_refresh = loop.time() + delay
                     if refresh_ok and self.torrent and self.state.connected:
@@ -1299,6 +1397,12 @@ class Mole:
             try:
                 await asyncio.sleep(2)  # Check every 2 seconds
 
+                if self._profile_mode:
+                    request = self.provider.store.read_activation()
+                    if request is not None:
+                        await self._activate_profile_bundle(request)
+                        continue
+
                 try:
                     mtime = trigger_file.stat().st_mtime
                     if mtime > last_mtime:
@@ -1317,7 +1421,127 @@ class Mole:
             except Exception as e:
                 log.error(f"Restart watcher error: {e}")
 
+    async def _profile_activation_ready(self):
+        attempt, gate = self._validation_attempt, self._validation_gate
+        now = time.monotonic()
+        if (attempt is None or gate is None or attempt.generation != self.state.generation or
+                dict(attempt.candidate) != self.provider._selected_server or
+                not self.provider.authorization_current(attempt.candidate) or
+                not self.state.tunnel_ready or not self.state.authorization_ready or not self.state.gate_open or
+                min(self.state.tunnel_deadline, self.state.authorization_deadline) <= now or
+                (self.config.port_forward and not self.provider.forwarding_valid()) or
+                (self.torrent is not None and not self.state.client_ready) or
+                (self.config.post_connect_hook and self.state.hook_ready is not True)):
+            return False
+        if (self.state.dns_generation != self.state.generation or
+                self.state.dns_ready is not True or self.state.dns_deadline <= now):
+            if not await self._check_dns_health():
+                return False
+        if (attempt != self._validation_attempt or attempt.generation != self.state.generation or
+                self.state.dns_generation != self.state.generation or
+                self.state.dns_ready is not True or self.state.dns_deadline <= time.monotonic()):
+            return False
+        return await gate.verify_open(attempt)
+
+    async def _activate_profile_bundle(self, request) -> bool:
+        if not self._profile_mode:
+            raise ValueError('profile activation requires provisioned mode')
+        while self._renewal_task is not None and not self._renewal_task.done():
+            await asyncio.shield(self._renewal_task)
+        if self.provider.store.read_activation() != request:
+            return False
+        task = asyncio.create_task(self._activate_profile_bundle_owned(request))
+        self._renewal_task = task
+        try:
+            return await task
+        finally:
+            if self._renewal_task is task and task.done():
+                self._renewal_task = None
+
+    async def _activate_profile_bundle_owned(self, request):
+        store = self.provider.store
+        # Capability rejection must precede any active profile or gate change.
+        try:
+            if self._validator is None:
+                raise ValueError('profile validator unavailable')
+            await self._validator.describe_profiles(self._validation_config_digest(), time.monotonic() + 20)
+        except Exception:
+            store.finish_activation(request, False, request.previous_profile_id, 'profile_activation_failed')
+            self.state.activation_status = 'rejected'
+            self._publish_readiness()
+            return False
+        request = store.begin_activation(request)
+        budget = self.config.proton_recovery_cycle_timeout
+        rollback_budget = min(90, budget / 2)
+        deadline = time.monotonic() + budget
+        trial_deadline = deadline - rollback_budget
+        self.state.activation_status = 'trial'
+        self.provider._trial_revision = request.revision
+        cancelled = None
+        try:
+            async def trial():
+                if not await self._full_renewal_owned('profile_activation'):
+                    return False
+                while time.monotonic() < trial_deadline:
+                    if await self._profile_activation_ready():
+                        return True
+                    await asyncio.sleep(min(.1, max(0, trial_deadline - time.monotonic())))
+                return False
+            if await asyncio.wait_for(trial(), max(.001, trial_deadline - time.monotonic())):
+                selected = self.provider._selected_server
+                store.finish_activation(request, True, selected['profile_id'], 'accepted')
+                self.provider._trial_revision = None
+                self.state.activation_status = 'committed'
+                self._publish_readiness()
+                return True
+        except asyncio.CancelledError as error:
+            cancelled = error
+        except Exception:
+            log.warning('Profile activation failed; attempting bounded rollback')
+
+        async def rollback():
+            await self._stop_validation()
+            self.provider._trial_revision = None
+            store.finish_activation(request, False, request.previous_profile_id,
+                                    'cancelled' if cancelled is not None else 'profile_activation_failed')
+            self.provider._recovery_policy = None
+            restored = False
+            if request.previous_revision is not None and not self.shutdown_event.is_set():
+                restored = await self._full_renewal_owned('profile_rollback')
+                restored = restored and await self._profile_activation_ready()
+            self.state.activation_status = 'rolled_back' if restored else 'blocked'
+            if not restored:
+                await self._stop_validation()
+                self.state.connected = self.state.tunnel_ready = self.state.client_ready = False
+                store.mark_activation_blocked(request.nonce)
+            self._publish_readiness()
+
+        # Drain bounded rollback even if the initiating watcher is cancelled.
+        recovery = asyncio.create_task(asyncio.wait_for(rollback(), max(.001, deadline - time.monotonic())))
+        try:
+            while not recovery.done():
+                try:
+                    await asyncio.shield(recovery)
+                except asyncio.CancelledError as error:
+                    cancelled = cancelled or error
+            recovery.result()
+        except Exception:
+            self.provider._trial_revision = None
+            await self._stop_validation()
+            self.state.connected = self.state.tunnel_ready = self.state.client_ready = False
+            self.state.activation_status = 'blocked'
+            try:
+                store.mark_activation_blocked(request.nonce)
+            except ValueError:
+                log.warning('Profile rollback receipt unavailable')
+            self._publish_readiness()
+        if cancelled is not None:
+            raise cancelled
+        return False
+
     async def _check_health(self) -> bool:
+        if self._profile_mode and not await self._enforce_profile_validity():
+            return False
         if self._validated_mode:
             attempt = self._validation_attempt
             gate = self._validation_gate

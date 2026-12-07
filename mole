@@ -6,6 +6,19 @@
 ╚═══════════════════════════════════════════════════════════════════════════╝
 """
 
+import sys
+
+# CLI policy is shared. Retain legacy library definitions and the apply command
+# for API-mode users, but never let that older path mutate a profile deployment.
+if __name__ == '__main__':
+    if len(sys.argv) < 2 or sys.argv[1] != 'apply':
+        from mole_pkg.cli import main as shared_main
+        sys.exit(shared_main())
+    from mole_pkg.config import Config as SharedConfig
+    if SharedConfig().get('PROTON_CONNECTION_MODE', 'api') == 'provisioned':
+        print('Provisioned mode uses mole profiles activate; legacy apply is disabled.')
+        sys.exit(1)
+
 import asyncio
 import subprocess
 import json

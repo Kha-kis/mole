@@ -7,6 +7,7 @@ DEFAULT_CONFIG_DIR = "/etc/mole"
 DEFAULT_CONFIG_FILE = "/etc/mole/config"
 DEFAULT_STATE_DIR = "/var/lib/mole"
 DEFAULT_WG_CONF = "/etc/wireguard/mole.conf"
+DEFAULT_PROTON_CLIENT_VERSION = '6.2.0'
 
 # PIA CA Certificate
 PIA_CA_CERT = """-----BEGIN CERTIFICATE-----
@@ -55,6 +56,21 @@ iyd1Fzx0yujuiXDROLhISLQDRjVVAvawrAtLZWYK31bY7KlezPlQnl/D9Asxe85l
 """
 
 # Default config template
+PROVISIONED_CONFIG_TEMPLATE = """# MOLE provisioned Proton runtime
+VPN_PROVIDER=proton
+PROTON_CONNECTION_MODE=provisioned
+STATE_DIR={state_dir}
+PROTON_PROFILE_DIR={profiles}
+PROTON_EXIT_VALIDATOR={validator}
+PROTON_VALIDATION_CGROUP_ROOT={cgroup}
+# Enable forwarding and configure torrent integration only when provisioned.
+PORT_FORWARD=false
+TORRENT_CLIENT=none
+HTTP_API_ENABLED=false
+PROXY_ENABLED=false
+DOT_ENABLED=false
+"""
+
 CONFIG_TEMPLATE = """# MOLE Configuration
 
 # VPN Provider (currently only 'pia' supported)

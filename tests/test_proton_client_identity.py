@@ -7,7 +7,14 @@ from unittest.mock import Mock, patch
 
 from mole_pkg.config import Config
 from mole_pkg.utils import VPNState
-from proton.exceptions import ProtonError
+try:
+    from proton.exceptions import ProtonError
+except ImportError:
+    class ProtonError(Exception):
+        """SDK-free exception double; Session itself is mocked in these tests."""
+        def __init__(self, payload):
+            self.code = payload['Code']
+            super().__init__('synthetic Proton rejection')
 
 from mole_pkg.providers import proton
 
@@ -16,8 +23,8 @@ class ProtonClientIdentity(unittest.TestCase):
     def test_default_identity_is_verified_version(self):
         with patch.object(proton, 'ProtonAPISession') as api:
             proton.ProtonSessionWrapper(Path('/unused'))._create_session()
-        self.assertEqual(api.call_args.kwargs['appversion'], 'linux-vpn@4.19.1')
-        self.assertEqual(api.call_args.kwargs['user_agent'], 'ProtonVPN/4.19.1 (Linux)')
+        self.assertEqual(api.call_args.kwargs['appversion'], 'linux-vpn@6.2.0')
+        self.assertEqual(api.call_args.kwargs['user_agent'], 'ProtonVPN/6.2.0 (Linux)')
 
     def test_override_applies_to_new_and_loaded_session(self):
         saved = {'session_data': {'AccessToken': 'synthetic'}, 'cookies': {'a': 'b'}}
@@ -42,7 +49,7 @@ class ProtonClientIdentity(unittest.TestCase):
 
     def test_config_identity_default_and_validation(self):
         config = Config('/nonexistent')
-        self.assertEqual(config.proton_client_version, '4.19.1')
+        self.assertEqual(config.proton_client_version, '6.2.0')
         config._data['PROTON_CLIENT_VERSION'] = '4.20.2'
         self.assertEqual(config.proton_client_version, '4.20.2')
         config._data['PROTON_CLIENT_VERSION'] = ''
