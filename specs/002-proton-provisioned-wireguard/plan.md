@@ -289,7 +289,7 @@ Both entrypoints share profile/init/validate/discovery policy, not copied rules.
 
 ## Public And Production Gates
 
-- [ ] Review diff/evidence and publish a clearly based feature PR preserving
+- [x] Review diff/evidence and publish a clearly based feature PR preserving
   PR #33. Use maintainer GitHub no-reply identity; scan all artifacts for secrets
   and host records. No implicit merge/release.
 - [ ] Refresh live network/service references. Privately prove real certificate,
@@ -326,5 +326,6 @@ discovery, unrelated router optimization and cleanup. Owner approved native
 execution. Independent review and its regression-backed fixes are complete;
 674 tests and the synthetic packet checks pass. Daemon orchestration also passes
 with simulated I/O. Actual Python 3.8, installer and complete real-stack/live
-acceptance remain unverified; publication, merge, release and rollout are not
-implied by these source checks.
+acceptance remain unverified. Draft [PR #35](https://github.com/Kha-kis/mole/pull/35)
+is stacked on #33; no merge, release or rollout is implied by source checks or
+publication.

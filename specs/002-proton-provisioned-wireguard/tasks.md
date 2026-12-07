@@ -53,7 +53,7 @@ not silently converted and new profile setup needs no SDK/password.
 - [x] T020 [US4] Make the optional account SDK explicit in `install.sh` and update `config.example`/`README.md`.
 - [x] T021 [US4] Verify CLI roundtrips, nonmutating legacy validation and installer argument policy in `tests/test_profile_cli.py`.
 - [x] T022 [US4] Finish independent whole-branch review and regression-backed fixes; `plan.md`.
-- [ ] T023 [US4] Publish reviewed generic source as a clearly based pull request; `README.md` and feature artifacts only.
+- [x] T023 [US4] Publish reviewed generic source as draft [PR #35](https://github.com/Kha-kis/mole/pull/35), stacked on #33; no merge, release or deployment.
 
 ## Acceptance And Release Gates
 
