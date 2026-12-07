@@ -78,11 +78,17 @@ never assumes success or resumes an old grant: revalidate the recorded previous
 profile, or remain blocked if absent/expired/revoked. Operator must explicitly
 retry the candidate after an interrupted trial.
 
-`clock.json`: highest accepted wall time and per-credential known expiry, kept
-private with atomic writes. Backward clock anomalies block admission; expiry
-deadlines in a process are never extended by wall-clock rollback. A same-key
-record cannot merely claim a later expiry; actual renewed issuance evidence
-must be separately enrolled and checked, not silently inferred.
+`clock.json`: `wall`, per-credential `expiries`, `boot_id`, `observed_mono` and
+per-credential monotonic `deadlines`, kept private with atomic writes. Backward
+clock anomalies block admission. Restart in the same boot preserves the earlier
+deadline even if wall time lags elapsed monotonic time. A changed boot requires
+a bounded positive operating-system UTC synchronization check before reanchoring;
+unavailable/negative status leaves runtime blocked, not using an account fallback.
+Explicit import anchors wall/monotonic time before credential derivation/copy.
+Authorization reads atomic records without taking the static-import writer lock.
+A same-key issuance expiry is immutable in either direction. Actual renewed
+issuance needs separately checked enrollment or a new provider-issued credential,
+not a metadata timestamp edit; no such renewal importer is implemented in V1.
 
 ## Attempt And Health
 
@@ -103,6 +109,10 @@ Credential states: valid, expiring, expired, clock_invalid, invalid. New fixed
 recovery reasons: profile_invalid, profile_expired, profile_clock_invalid,
 profile_activation_failed. Missing/unknown fields fail closed. Keep existing
 public response fields and separate tunnel/DNS/lease/client/hook evidence.
+DNS evidence includes `dns_generation`; a new connection clears it, late probes
+cannot publish into a newer generation, and activation requires a fresh
+same-generation result. Console status exposes mode/profile/expiry/activation
+even when the namespace or HTTP API is unavailable.
 
 Expire the workload grant no later than the credential validity deadline,
 even if the controller stops refreshing. On expiry close/revoke the gate before

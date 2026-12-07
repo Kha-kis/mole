@@ -401,6 +401,12 @@ not a claim of connectivity; inspect/status show its outcome. Failed activation
 restores a still-valid, authorized previous profile or remains blocked. Expired
 credentials never qualify workload access, even if the encrypted interface
 remains present. Warnings occur at 30/14/7/1 days; unknown expiry is rejected.
+Monotonic credential bounds persist across process restarts. After a host reboot,
+runtime requires a positive local UTC synchronization check before reanchoring;
+otherwise it stays blocked. V1 does not accept editing an existing credential's
+expiry in either direction: import a new provider-issued credential for a changed
+lifetime. `mole status --config PATH` shows profile and activation state even if
+the namespace or HTTP API is unavailable.
 
 New `mole init` recommends profile mode when Proton is selected and leaves
 services stopped until profiles and prerequisites are ready. Fresh installs do

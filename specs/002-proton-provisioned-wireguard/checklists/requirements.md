@@ -19,7 +19,12 @@ Created 2026-12-06. Feature: ../spec.md.
 No unresolved scope question blocks design review. Live profile provenance
 validation remains a deployment gate, not a fabricated completed check.
 
-Implementation planning: research, data model, contracts, quickstart and
+Historical planning checkpoint: research, data model, contracts, quickstart and
 task-by-task plan are written. No before_plan/after_plan extension hooks are
 registered. Source implementation, tests and live acceptance remain unexecuted.
 - [ ] Owner review of the implementation plan before execution.
+
+Execution note (2026-12-07): the owner subsequently approved the plan and native
+execution before source changes. Current implementation/review evidence and
+remaining deployment gates are tracked in ../plan.md and ../tasks.md; the
+planning-review markers above are retained rather than rewritten by execution.

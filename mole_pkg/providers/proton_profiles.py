@@ -70,8 +70,16 @@ class ProvisionedProtonProvider(ProtonTransportProvider):
             current = self._current() if self._trial_revision is None else None
             revision = self._trial_revision or current['revision']
             bundle = load_bundle(self.store.root, revision, now)
+            trusted_clock = False
+            if self.store.clock_needs_sync():
+                result = await self._lease_command(
+                    ['timedatectl', 'show', '--property=NTPSynchronized', '--value'], timeout=5)
+                trusted_clock = result.returncode == 0 and result.stdout.strip() == 'yes'
+                if not trusted_clock:
+                    raise ProfileError('profile_clock_invalid')
+            now, mono = time.time(), time.monotonic()
             with self.store._lock():
-                self.store._clock(now)
+                persisted = self.store._clock(now, bundle.profiles, allow_reanchor=trusted_clock, now_mono=mono)
             preferred_id = current['profile_id'] if current else bundle.preferred_id
             preferred = next((r for r in bundle.profiles if r.id == preferred_id), None)
             if preferred is None:
@@ -80,15 +88,20 @@ class ProvisionedProtonProvider(ProtonTransportProvider):
             initial = self.config.get('PROTON_SERVER', '').strip() or preferred.server_name
             if initial not in names:
                 raise ProfileError()
+            if self._recovery_policy is None or self._recovery_policy.names != names:
+                self._recovery_policy = ApprovedServerPolicy(names, initial, self.config.proton_failover_cooldown)
             candidates = []
-            for record in bundle.profiles:
+            ordered = sorted(bundle.profiles, key=lambda record: record.id != preferred_id)
+            for record in ordered:
                 if record.server_name not in names or record.expires_at <= now:
+                    continue
+                if not self.failover_enabled and record.id != preferred_id:
                     continue
                 if self.config.port_forward and not (record.p2p and record.natpmp):
                     continue
                 identity = record.credential_public_key
-                self._deadlines[identity] = credential_deadline(record.expires_at, now, mono,
-                                                               self._deadlines.get(identity))
+                previous = min(self._deadlines.get(identity, persisted[identity]), persisted[identity])
+                self._deadlines[identity] = credential_deadline(record.expires_at, now, mono, previous)
                 if self._deadlines[identity] > mono:
                     candidates.append(self._candidate(bundle, record))
             if not candidates:
@@ -97,8 +110,6 @@ class ProvisionedProtonProvider(ProtonTransportProvider):
                 preferred=preferred_id), sort_keys=True).encode()).hexdigest()
             if self.before_recovery_change is not None:
                 await self.before_recovery_change(candidates, scope)
-            if self._recovery_policy is None or self._recovery_policy.names != names:
-                self._recovery_policy = ApprovedServerPolicy(names, initial, self.config.proton_failover_cooldown)
             self._bundle = bundle
             self._validated_candidates = candidates
             self._validated_scope = scope
@@ -107,14 +118,18 @@ class ProvisionedProtonProvider(ProtonTransportProvider):
             self.state.cache_age_seconds = None
             self.state.recovery_reason = 'none'
             return True
-        except (ValueError, OSError, TypeError, KeyError):
+        except (ValueError, OSError, TypeError, KeyError) as error:
+            if (isinstance(error, ProfileError) and str(error) == 'profile_store_conflict' and
+                    self._selected_server is not None and self.authorization_current(self._selected_server)):
+                return True
             if self.before_recovery_change is not None:
                 await self.before_recovery_change([], None)
             self._validated_candidates = []
             self._validated_scope = None
             self._validated_deadline = 0
             self._selected_server = None
-            self.state.recovery_reason = 'profile_invalid'
+            self.state.recovery_reason = str(error) if isinstance(error, ProfileError) and str(error) in (
+                'profile_expired', 'profile_clock_invalid') else 'profile_invalid'
             return False
 
     def authorization_current(self, candidate):
@@ -129,9 +144,11 @@ class ProvisionedProtonProvider(ProtonTransportProvider):
             if current_revision != self._bundle.revision:
                 return False
             bundle = load_bundle(self.store.root, current_revision, now)
-            with self.store._lock():
-                self.store._clock(now)
-            return any(self._candidate(bundle, r) == checked for r in bundle.profiles)
+            persisted = self.store.credential_bound(checked['credential_public_key'])
+            self._deadlines[checked['credential_public_key']] = min(
+                self._deadlines[checked['credential_public_key']], persisted)
+            return (time.monotonic() < persisted and time.time() < checked['expires_at'] and
+                    any(self._candidate(bundle, r) == checked for r in bundle.profiles))
         except (ValueError, OSError, KeyError, TypeError):
             return False
 

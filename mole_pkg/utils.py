@@ -67,6 +67,7 @@ class VPNState:
     gate_verification_deadline: float = 0.0
     dns_ready: Optional[bool] = None
     dns_deadline: float = 0.0
+    dns_generation: Optional[int] = None
     discovery_source: str = 'none'
     cache_age_seconds: Optional[float] = None
     cache_age_recorded_mono: float = 0.0
@@ -132,7 +133,7 @@ def write_runtime_readiness(directory: Path, state: VPNState) -> None:
                  'next_retry_deadline', 'recovery_reason', 'forwarding_required', 'client_required'):
         evidence[name] = getattr(state, name)
     for name in ('connection_mode', 'profile_id', 'profile_revision', 'credential_expires_at',
-                 'credential_deadline', 'credential_status', 'activation_status'):
+                 'credential_deadline', 'credential_status', 'activation_status', 'dns_generation'):
         evidence[name] = getattr(state, name)
     age = state.cache_age_seconds
     if age is not None and state.cache_age_recorded_mono:
@@ -209,6 +210,8 @@ def read_runtime_readiness(directory: Path) -> dict:
                 result[name] = value if isinstance(value, str) and re.fullmatch(r'[a-z0-9_-]{1,64}', value) else None
             if not credential_valid:
                 result.update(workload_ready=False, authorization_ready=False, gate_open=False, client_ready=False)
+            if type(evidence.get('dns_generation')) is not int or evidence['dns_generation'] != generation:
+                result.update(dns_ready=False, workload_ready=False)
         return result
     except (OSError, ValueError, TypeError, KeyError, IndexError):
         return blocked

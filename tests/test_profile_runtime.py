@@ -84,6 +84,7 @@ class ProfileRuntime(unittest.IsolatedAsyncioTestCase):
         mole.state.gate_verification_deadline = time.monotonic() + 60
         mole.state.dns_ready = True
         mole.state.dns_deadline = time.monotonic() + 50
+        mole.state.dns_generation = mole.state.generation
         mole.state.forwarding_required = mole.state.client_required = False
         mole.state.discovery_source = 'provisioned'
         write_runtime_readiness(self.root, mole.state)

@@ -112,3 +112,16 @@ class ProfileCLI(unittest.TestCase):
         bad = subprocess.run(['bash', 'install.sh', '--upgrade', '--legacy-proton-api'],
                              capture_output=True, text=True, timeout=5)
         self.assertEqual(bad.returncode, 2)
+
+    def test_explicit_pia_regions_does_not_require_private_proton_config(self):
+        with patch.object(cli, 'Config', side_effect=PermissionError('private config unavailable')), patch.object(
+                cli, '_cmd_regions_pia', return_value=0):
+            self.assertEqual(cli.cmd_regions(argparse.Namespace(provider='pia')), 0)
+
+    def test_api_autoselect_rejects_custom_target_instead_of_editing_default(self):
+        self.config.write_text('VPN_PROVIDER=proton\nPROTON_CONNECTION_MODE=api\n')
+        output = io.StringIO()
+        with patch.object(cli, '_cmd_autoselect_proton', return_value=0), patch.object(
+                cli, '_cmd_autoselect_pia', return_value=0), contextlib.redirect_stdout(output):
+            self.assertEqual(cli.cmd_autoselect(argparse.Namespace(config=str(self.config))), 1)
+        self.assertIn('default configuration', output.getvalue())

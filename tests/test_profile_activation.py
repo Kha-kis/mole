@@ -33,6 +33,7 @@ class ProfileActivation(unittest.IsolatedAsyncioTestCase):
         mole.state.tunnel_deadline = mole.state.authorization_deadline = time.monotonic() + 90
         mole.state.dns_ready = True
         mole.state.dns_deadline = time.monotonic() + 60
+        mole.state.dns_generation = mole.state.generation
         return True
 
     async def test_import_is_nonmutating(self):

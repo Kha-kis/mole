@@ -25,6 +25,13 @@ REVISION = re.compile(r'[0-9a-f]{32}\Z', re.ASCII)
 SERVER = re.compile(r'[A-Z]{2}(?:-[A-Z0-9]+)*#[0-9]+\Z', re.ASCII)
 
 
+def boot_identity():
+    value = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+    if not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', value):
+        raise ProfileError('profile_clock_invalid')
+    return value
+
+
 class ProfileError(ValueError):
     def __init__(self, code='profile_invalid'):
         super().__init__(code)
@@ -386,22 +393,64 @@ class ProfileStore:
         except FileNotFoundError:
             return None
 
-    def _clock(self, now, records=()):
-        clock = self._optional('clock.json') or {'wall': now, 'expiries': {}}
-        if (set(clock) != {'wall', 'expiries'} or not isinstance(clock['expiries'], dict) or
-                _number(clock['wall']) > now):
+    def clock_needs_sync(self):
+        clock = self._optional('clock.json')
+        return clock is None or clock.get('boot_id') != boot_identity()
+
+    def _checked_clock(self, now, mono, allow_reanchor=False):
+        clock = self._optional('clock.json')
+        boot = boot_identity()
+        fields = {'wall', 'expiries', 'boot_id', 'observed_mono', 'deadlines'}
+        if clock is None or set(clock) == {'wall', 'expiries'}:
+            if not allow_reanchor:
+                raise ProfileError('profile_clock_invalid')
+            clock = dict(wall=now, expiries=(clock or {}).get('expiries', {}),
+                         boot_id=boot, observed_mono=mono, deadlines={})
+        if (set(clock) != fields or not isinstance(clock['expiries'], dict) or
+                not isinstance(clock['deadlines'], dict) or
+                type(clock['observed_mono']) not in (int, float) or
+                not math.isfinite(clock['observed_mono']) or clock['observed_mono'] < 0):
             raise ProfileError('profile_clock_invalid')
+        if clock['boot_id'] != boot:
+            if not allow_reanchor:
+                raise ProfileError('profile_clock_invalid')
+            clock.update(boot_id=boot, wall=now, observed_mono=mono, deadlines={})
+        if _number(clock['wall']) > now or mono < clock['observed_mono']:
+            raise ProfileError('profile_clock_invalid')
+        return clock
+
+    def _clock(self, now, records=(), allow_reanchor=False, now_mono=None):
+        mono = time.monotonic() if now_mono is None else now_mono
+        clock = self._checked_clock(now, mono, allow_reanchor)
         for record in records:
             previous = clock['expiries'].get(record.credential_public_key)
-            if previous is not None and _number(previous) < record.expires_at:
+            if previous is not None and _number(previous) != record.expires_at:
                 raise ProfileError()
             clock['expiries'][record.credential_public_key] = record.expires_at
+            clock['deadlines'][record.credential_public_key] = credential_deadline(
+                record.expires_at, now, mono, clock['deadlines'].get(record.credential_public_key))
         clock['wall'] = now
+        clock['observed_mono'] = mono
         _atomic(self.root / 'clock.json', clock, self.owner_uid)
+        return dict(clock['deadlines'])
+
+    def credential_bound(self, identity):
+        # Atomic clock records can be read while an unrelated static import
+        # owns the writer lock. Reading authorization must not mutate the store.
+        clock = self._optional('clock.json')
+        now, mono = time.time(), time.monotonic()
+        if (clock is None or clock.get('boot_id') != boot_identity() or
+                _number(clock.get('wall')) > now or
+                type(clock.get('observed_mono')) not in (int, float) or
+                not math.isfinite(clock['observed_mono']) or mono < clock['observed_mono'] or
+                not isinstance(clock.get('deadlines'), dict)):
+            raise ProfileError('profile_clock_invalid')
+        return _number(clock['deadlines'].get(identity))
 
     @_fixed_errors
     def stage(self, manifest_path: Path, now_wall: float) -> str:
         now = _number(now_wall)
+        observed_mono = time.monotonic()
         source_owner = os.getuid()
         if os.geteuid() == 0 and os.environ.get('SUDO_UID', '').isdigit():
             source_owner = int(os.environ['SUDO_UID'])
@@ -425,7 +474,7 @@ class ProfileStore:
             raise ProfileError()
         revision = secrets.token_hex(16)
         with self._lock():
-            self._clock(now, records)
+            self._clock(now, records, allow_reanchor=True, now_mono=observed_mono)
             bundles = self.root / 'bundles'
             bundles.mkdir(mode=0o700, exist_ok=True)
             _private_directory(bundles, self.owner_uid)
@@ -467,6 +516,7 @@ class ProfileStore:
             return {'revision': None, 'profiles': [], 'activation_status': activation_status}
         bundle = _bundle(self.root, selected, now, self.owner_uid)
         return dict(revision=bundle.revision, preferred_id=bundle.preferred_id,
+                    active_profile_id=current['profile_id'] if current is not None and current['revision'] == selected else None,
                     activation_status=activation_status, profiles=[
             dict(id=r.id, expires_at=r.expires_at, status='expired' if now >= r.expires_at else 'valid')
             for r in bundle.profiles])
@@ -556,7 +606,10 @@ class ProfileStore:
                  current['revision'] == request.previous_revision and current['profile_id'] == request.previous_profile_id))
             interrupted_commit = (request.phase == 'trial' and current is not None and
                 generation == request.expected_generation + 1 and current['revision'] == request.revision)
-            if not prior_matches and not (not accepted and interrupted_commit):
+            already_restored = (request.phase == 'trial' and current is not None and
+                generation == request.expected_generation + 2 and current['revision'] == request.previous_revision and
+                current['profile_id'] == request.previous_profile_id)
+            if not prior_matches and not (not accepted and (interrupted_commit or already_restored)):
                 raise ProfileError('profile_store_conflict')
             if accepted:
                 if request.phase != 'trial':

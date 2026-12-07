@@ -29,7 +29,8 @@ The approved host-specific design remains outside this public worktree.
 - No new runtime dependency, unrelated refactor, media cleanup or speed-limit change.
 - Test-first changes and independent review precede deployment; unit success
   does not qualify an unexercised network acceptance check.
-- Production, merge and release retain separate gates; this is planning only.
+- Production, merge and release retain separate gates; source completion does
+  not satisfy those gates.
 
 ## Review Focus
 
@@ -260,27 +261,29 @@ repository `mole`, installer, templates, README and existing compatibility tests
 **Interfaces:** `cmd_profiles(args)` and exact command semantics in the contract.
 Both entrypoints share profile/init/validate/discovery policy, not copied rules.
 
-- [ ] Write `ProfileCLI.test_both_entrypoints_and_wizard_roundtrip`: synthetic
+- [x] Write `ProfileCLI.test_both_entrypoints_and_wizard_roundtrip`: synthetic
   prompts produce explicit profile config without SDK/password; no workload is
   started before activation acceptance. Test all profile commands and arguments.
-- [ ] Write `ProfileCLI.test_legacy_upgrade_is_nonmutating`: old mode/credentials
+- [x] Write `ProfileCLI.test_legacy_upgrade_is_nonmutating`: old mode/credentials
   survive with one warning; PIA defaults remain; --upgrade skips init and SDK
   changes. Fresh install skips SDK unless --legacy-proton-api is explicit.
-- [ ] Write `ProfileCLI.test_discovery_helpers_do_not_cross_modes`: profile
+- [x] Write `ProfileCLI.test_discovery_helpers_do_not_cross_modes`: profile
   regions lists imported metadata only; autoselect rejects with explicit
   activation guidance, no account call/config rewrite. Legacy apply/validate
   cannot bypass the shared profile validator.
-- [ ] Write `ProfileCLI.test_secret_safe_summary`: sentinel private key/evidence
+- [x] Write `ProfileCLI.test_secret_safe_summary`: sentinel private key/evidence
   labels and malformed parser/child output never reach stdout/stderr/logs;
   activation reports queued, not connected.
-- [ ] Run CLI tests red; implement shared dispatch/new templates/install choice
+- [x] Run CLI tests red; implement shared dispatch/new templates/install choice
   and migration docs. Correct old automatic certificate-renewal claims; do not
   promise a guessed one-year lifetime. Keep old SDK installed on upgrades.
-- [ ] Add explicit synthetic root acceptance patterned on the existing harness:
+- [x] Add explicit synthetic root acceptance patterned on the existing harness:
   lifecycle/route/Docker-overlap preflight, unique owned namespace/cgroup only,
-  bounded cleanup in finally. Cover API-denied startup/recovery, TCP/UDP/DNS/
-  IPv6 escape, expiry while controller stalled, cancellation and rollback.
-- [ ] Run [quickstart](quickstart.md), full existing/new suite and independent
+  bounded cleanup in finally. Cover denied account access during local provider
+  preparation, TCP/UDP/DNS/IPv6 escape, expiry without refresh and observer
+  cancellation. Daemon/store tests separately cover startup/recovery/rollback;
+  the complete daemon-plus-kernel/provider matrix remains a deployment gate.
+- [x] Run [quickstart](quickstart.md), full existing/new suite and independent
   whole-branch safety/compatibility review. Fix findings with failing regressions;
   commit source/docs/tests only, no deployment changes.
 
@@ -320,4 +323,8 @@ Planning itself satisfies no implementation or production acceptance criterion.
 Interfaces match the contract and each Review Focus item has a named test owner.
 Deferred: provider-facing renewal/login client, IPv6 profiles, dynamic endpoint
 discovery, unrelated router optimization and cleanup. Owner approved native
-execution; implementation is undergoing final independent review.
+execution. Independent review and its regression-backed fixes are complete;
+674 tests and the synthetic packet checks pass. Daemon orchestration also passes
+with simulated I/O. Actual Python 3.8, installer and complete real-stack/live
+acceptance remain unverified; publication, merge, release and rollout are not
+implied by these source checks.

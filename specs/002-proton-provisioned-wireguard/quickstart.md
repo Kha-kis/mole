@@ -1,7 +1,7 @@
 # Validation Quickstart
 
-Run after implementation. The planned commands/tests do not exist yet; this
-document is not a claim of passing implementation or network acceptance.
+Run against the candidate source. These checks exist, but this document is not
+a substitute for run-specific evidence or a claim of live-provider acceptance.
 
 ## Prerequisites
 
@@ -13,10 +13,11 @@ durable evidence separately before retiring disposable fixtures.
 
 ## Unprivileged Checks
 
-After implementing the planned modules, from the worktree:
+From the worktree:
 
 ```bash
 TMPDIR="$QA_RUN/tmp" PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest tests.test_profiles tests.test_profile_config tests.test_profile_provider tests.test_profile_runtime tests.test_profile_activation tests.test_profile_cli -v
+TMPDIR="$QA_RUN/tmp" PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest tests.test_profile_review tests.test_profile_daemon -v
 TMPDIR="$QA_RUN/tmp" PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests -v
 python3 -B -m mole_pkg --help
 python3 -B ./mole --help
@@ -24,9 +25,9 @@ git diff --check
 ```
 
 Expected: all assertions pass; both help surfaces expose profiles; no secret
-output/account calls in local scenarios. Fix the existing unconditional optional
-SDK exception import in `test_proton_client_identity.py` with synthetic fixture
-support, not hidden/skipped legacy coverage. Actual Python 3.8 execution is
+output/account calls in local scenarios. The optional SDK exception fixture in
+`test_proton_client_identity.py` preserves legacy coverage without requiring the
+SDK in profile-only installations. Actual Python 3.8 execution is
 required for a claimed compatibility matrix; AST parsing alone is insufficient.
 Disclose unavailable interpreter coverage, do not install a global toolchain.
 
@@ -45,6 +46,9 @@ Import stages only; inspect redacts; activate reports queued, not connected.
 Bad expiry/path/permissions/content leave accepted bytes unchanged. Automated
 tests exercise stopped-daemon first start, conflicting requests and interrupted
 trial restoration; never point synthetic configuration at a real endpoint.
+`test_profile_daemon.py` runs the actual daemon startup/recovery/shutdown with
+strictly simulated network and validator I/O, including expired blocked startup.
+It does not exercise a complete daemon against a real kernel/provider stack.
 
 ## Explicit Kernel Acceptance
 
@@ -53,11 +57,13 @@ Require root, QA lifecycle, route/Docker-overlap preflight and unique run input.
 The tool must provide a preflight-only invocation before mutation. The older
 gate harness is prior art, not proof of the new feature.
 
-Approved synthetic encrypted transport passes TCP/UDP/DNS. No direct/unapproved/
-IPv6 escape is observed. Blocked account services do not prevent startup or
-approved recovery. Expiry blocks even if the controller stalls. Cancellation
-and process-stop leave no probe child/stale grant; revalidated rollback works.
-No production namespace/table/cgroup/profile is modified.
+The runner checks local provider preparation with account/network access denied,
+then synthetic encrypted transport and profile-bound kernel gates: TCP/UDP/DNS,
+no direct/unapproved/IPv6 escape, expiry without controller refresh, and negative
+observer/cancellation cases. Activation/rollback are covered by the separate
+daemon/store tests, not this packet harness. Its receipt explicitly marks the
+complete live matrix incomplete. No production namespace/table/cgroup/profile
+is modified. A complete daemon plus kernel/provider integration remains a gate.
 
 ## Separate Production Acceptance
 

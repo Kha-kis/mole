@@ -92,7 +92,8 @@ class Mole:
         self.config = Config(config_path)
         self.state = VPNState()
         self.state.recovery_mode = 'validated' if self._validated_mode else self.config.proton_recovery_mode
-        self.state.connection_mode = self.config.proton_connection_mode
+        self.state.connection_mode = (self.config.proton_connection_mode
+                                      if self.config.vpn_provider.lower() in ('proton', 'protonvpn') else 'api')
         self.state.forwarding_required = self.config.port_forward
         self.state.client_required = self.config.torrent_client.lower() not in ('none', 'disabled', '')
         self.provider = get_vpn_provider(self.config, self.state)
@@ -585,16 +586,28 @@ class Mole:
             pass
 
     async def _check_dns_health(self):
+        generation = self.state.generation
         if (not getattr(self.state, 'authorization_ready', False) or
                 not getattr(self.state, 'gate_open', False) or
                 time.monotonic() >= getattr(self.state, 'authorization_deadline', 0)):
             self.state.dns_ready = None
+            self.state.dns_deadline = 0
+            self.state.dns_generation = None
             return False
         ready = await self._probe_dns()
-        if not ready and await self._repair_dns_worker():
-            ready = await self._probe_dns()
+        if generation != self.state.generation:
+            return False
+        if not ready:
+            repaired = await self._repair_dns_worker()
+            if generation != self.state.generation:
+                return False
+            if repaired:
+                ready = await self._probe_dns()
+        if generation != self.state.generation:
+            return False
         self.state.dns_ready = bool(ready)
         self.state.dns_deadline = time.monotonic() + 65 if ready else 0
+        self.state.dns_generation = generation
         if not ready:
             self.state.recovery_reason = 'dns_failed'
         self._publish_readiness()
@@ -833,8 +846,10 @@ class Mole:
         self._recovery_not_before = time.monotonic() + delay
         self._recovery_exhaustions = count + 1
         if self._validated_mode:
-            policy = cast(ProtonTransportProvider, self.provider)._policy()
-            earliest = policy.next_eligible_at(policy._resolved, time.monotonic())
+            policy = getattr(self.provider, '_recovery_policy', None)
+            if policy is None and not self._profile_mode:
+                policy = cast(ProtonTransportProvider, self.provider)._policy()
+            earliest = policy.next_eligible_at(policy._resolved, time.monotonic()) if policy is not None else None
             if earliest is not None and earliest > time.monotonic():
                 self._recovery_not_before = max(self._recovery_not_before, earliest)
                 scheduling_reason = 'pool_cooldown'
@@ -991,7 +1006,7 @@ class Mole:
             if not await prepare():
                 if self._validated_mode:
                     await self._reconcile_current_permission()
-                self.state.last_error = 'authentication_failed'
+                self.state.last_error = self.state.recovery_reason if self._profile_mode else 'authentication_failed'
                 self._defer_recovery()
                 return False
 
@@ -1052,6 +1067,9 @@ class Mole:
         self.state.connected = self.state.tunnel_ready = self.state.forwarding_ready = self.state.client_ready = False
         self.state.tunnel_deadline = self.state.port_deadline = 0
         self.state.last_error = 'connecting'
+        self.state.dns_ready = False
+        self.state.dns_deadline = 0
+        self.state.dns_generation = None
         self.state.recovery_reason = 'connecting'
         self._publish_readiness()
         if self._validated_mode:
@@ -1411,10 +1429,17 @@ class Mole:
                 not self.provider.authorization_current(attempt.candidate) or
                 not self.state.tunnel_ready or not self.state.authorization_ready or not self.state.gate_open or
                 min(self.state.tunnel_deadline, self.state.authorization_deadline) <= now or
-                self.state.dns_ready is not True or self.state.dns_deadline <= now or
                 (self.config.port_forward and not self.provider.forwarding_valid()) or
                 (self.torrent is not None and not self.state.client_ready) or
                 (self.config.post_connect_hook and self.state.hook_ready is not True)):
+            return False
+        if (self.state.dns_generation != self.state.generation or
+                self.state.dns_ready is not True or self.state.dns_deadline <= now):
+            if not await self._check_dns_health():
+                return False
+        if (attempt != self._validation_attempt or attempt.generation != self.state.generation or
+                self.state.dns_generation != self.state.generation or
+                self.state.dns_ready is not True or self.state.dns_deadline <= time.monotonic()):
             return False
         return await gate.verify_open(attempt)
 

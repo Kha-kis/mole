@@ -1463,6 +1463,30 @@ def cmd_status(args):
         print("\nNote: Run with sudo for full status (sudo mole status)")
         print("      Some information may be unavailable.\n")
 
+    try:
+        config = Config(getattr(args, 'config', DEFAULT_CONFIG_FILE))
+        if config.vpn_provider.lower() in ('proton', 'protonvpn') and config.proton_connection_mode == 'provisioned':
+            from datetime import datetime, timezone
+            from .profile_commands import inspect_config
+            from .utils import read_runtime_readiness
+            state_dir, netns = Path(config.state_dir), config.netns
+            metadata = inspect_config(config)
+            readiness = read_runtime_readiness(state_dir)
+            profile_id = readiness.get('profile_id') or metadata.get('active_profile_id')
+            row = next((r for r in metadata['profiles'] if r['id'] == profile_id), {})
+            expiry = readiness.get('credential_expires_at') or row.get('expires_at')
+            try:
+                expires_text = datetime.fromtimestamp(expiry, timezone.utc).isoformat()
+            except (TypeError, ValueError, OverflowError):
+                expires_text = 'unknown'
+            print('Connection mode: provisioned')
+            print('Profile: ' + (profile_id or 'unconfigured'))
+            print('Credential: ' + (readiness.get('credential_status') or 'not_proven') + '; expiry UTC ' + expires_text)
+            print('Activation: ' + metadata['activation_status'])
+            print('Workload ready: ' + ('yes' if readiness.get('workload_ready') is True else 'no'))
+    except (ValueError, OSError):
+        print('Profile state unavailable; verify configuration and private-file access.')
+
     result = subprocess.run(
         ["systemctl", "is-active", "mole"],
         capture_output=True, text=True
@@ -1539,8 +1563,15 @@ def cmd_ip(args):
 def cmd_regions(args):
     """List available VPN regions"""
     provider = getattr(args, 'provider', None)
-    config = Config(getattr(args, 'config', DEFAULT_CONFIG_FILE))
-    if config.vpn_provider.lower() in ('proton', 'protonvpn') and config.proton_connection_mode == 'provisioned':
+    config = None
+    if not provider or provider.lower() != 'pia':
+        try:
+            config = Config(getattr(args, 'config', DEFAULT_CONFIG_FILE))
+            config.proton_connection_mode
+        except (ValueError, OSError):
+            print('Configuration unavailable; use --config with a readable configuration.')
+            return 1
+    if config is not None and config.vpn_provider.lower() in ('proton', 'protonvpn') and config.proton_connection_mode == 'provisioned':
         from .profile_commands import inspect_config
         try:
             print(json.dumps(inspect_config(config)))
@@ -1552,7 +1583,7 @@ def cmd_regions(args):
     # Auto-detect provider from config if not specified
     if not provider:
         try:
-            config = Config()
+            config = config or Config()
             provider = config.vpn_provider.lower()
         except Exception:
             provider = 'pia'
@@ -1951,9 +1982,17 @@ def cmd_apikey(args):
 
 def cmd_autoselect(args):
     """Auto-select the best region/server based on latency"""
-    configured = Config(getattr(args, 'config', DEFAULT_CONFIG_FILE))
+    try:
+        configured = Config(getattr(args, 'config', DEFAULT_CONFIG_FILE))
+        configured.proton_connection_mode
+    except (ValueError, OSError):
+        print('Configuration unavailable; no selection or configuration change performed.')
+        return 1
     if configured.vpn_provider.lower() in ('proton', 'protonvpn') and configured.proton_connection_mode == 'provisioned':
         print('Provisioned mode does not use account discovery; use mole profiles activate.')
+        return 1
+    if getattr(args, 'config', DEFAULT_CONFIG_FILE) != DEFAULT_CONFIG_FILE:
+        print('Account-backed autoselect only supports the default configuration; no change performed.')
         return 1
     test_servers = getattr(args, 'servers', False)
     region_filter = getattr(args, 'region', None)
@@ -2702,7 +2741,8 @@ Examples:
     init_parser.add_argument("-f", "--force", action="store_true", help="Overwrite existing files")
 
     # status command
-    subparsers.add_parser("status", help="Show VPN status")
+    status_parser = subparsers.add_parser("status", help="Show VPN status")
+    status_parser.add_argument('--config', default=DEFAULT_CONFIG_FILE)
 
     # ip command
     subparsers.add_parser("ip", help="Show current public IP")

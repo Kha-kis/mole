@@ -48,7 +48,7 @@ Activate checks current-store CAS and queues a private request for the daemon;
 exit 0 means queued, not connected. The watcher consumes it within its existing
 two-second poll. A stopped daemon processes the request on its next start.
 Conflicting pending requests or stale revisions return 1, not implicit overwrite.
-Use `mole status`/existing authenticated status API to observe accepted, rolled
+Use `mole status --config PATH`/existing authenticated status API to observe accepted, rolled
 back or blocked outcome. No new unauthenticated HTTP mutation endpoint is added.
 
 Static import/inspect never require the daemon to stop. Activation trials have
@@ -123,6 +123,8 @@ Add the sanitized fields in `data-model.md` to current readiness/state/API/CLI
 output without removing old fields. Report `discovery_source=provisioned` only
 for profile mode and update all readers' allowlists together. Missing expiry,
 invalid clock or stale bundle identity cannot qualify workload readiness.
+Profile readiness also requires fresh DNS evidence from the current connection
+generation. Console status does not require an existing namespace or HTTP API.
 
 Use finite error/reason identifiers, including profile_invalid, profile_expired,
 profile_clock_invalid, profile_activation_failed and profile_store_conflict.
