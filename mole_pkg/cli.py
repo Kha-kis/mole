@@ -950,6 +950,10 @@ def cmd_init(args):
     proton_netshield = 0
 
     if vpn_provider == "proton":
+        mode = input('Proton setup: 1. Provisioned profiles (recommended), 2. Legacy account API [1]: ').strip()
+        if mode != '2':
+            from .profile_commands import init_provisioned
+            return init_provisioned(config_dir, state_dir, config_file)
         # Check for proton-client dependency
         print("\nChecking dependencies...")
         try:
@@ -1535,6 +1539,15 @@ def cmd_ip(args):
 def cmd_regions(args):
     """List available VPN regions"""
     provider = getattr(args, 'provider', None)
+    config = Config(getattr(args, 'config', DEFAULT_CONFIG_FILE))
+    if config.vpn_provider.lower() in ('proton', 'protonvpn') and config.proton_connection_mode == 'provisioned':
+        from .profile_commands import inspect_config
+        try:
+            print(json.dumps(inspect_config(config)))
+            return 0
+        except (ValueError, OSError):
+            print('profile_invalid')
+            return 1
 
     # Auto-detect provider from config if not specified
     if not provider:
@@ -1938,6 +1951,10 @@ def cmd_apikey(args):
 
 def cmd_autoselect(args):
     """Auto-select the best region/server based on latency"""
+    configured = Config(getattr(args, 'config', DEFAULT_CONFIG_FILE))
+    if configured.vpn_provider.lower() in ('proton', 'protonvpn') and configured.proton_connection_mode == 'provisioned':
+        print('Provisioned mode does not use account discovery; use mole profiles activate.')
+        return 1
     test_servers = getattr(args, 'servers', False)
     region_filter = getattr(args, 'region', None)
     tier = getattr(args, 'tier', 2)
@@ -2667,6 +2684,19 @@ Examples:
 
     subparsers = parser.add_subparsers(dest="command", help="Command to run")
 
+    from .profile_commands import cmd_profiles
+    profiles = subparsers.add_parser('profiles', help='Manage private provisioned profiles')
+    profile_actions = profiles.add_subparsers(dest='profile_action', required=True)
+    for action in ('import', 'inspect', 'activate'):
+        command = profile_actions.add_parser(action)
+        command.add_argument('--config', default=DEFAULT_CONFIG_FILE)
+        if action == 'import':
+            command.add_argument('--manifest', required=True)
+        else:
+            command.add_argument('--bundle', required=(action == 'activate'))
+        if action == 'inspect':
+            command.add_argument('--json', action='store_true')
+
     # init command
     init_parser = subparsers.add_parser("init", help="Initialize MOLE")
     init_parser.add_argument("-f", "--force", action="store_true", help="Overwrite existing files")
@@ -2689,6 +2719,7 @@ Examples:
 
     # regions command
     regions_parser = subparsers.add_parser("regions", help="List VPN regions/countries")
+    regions_parser.add_argument('--config', default=DEFAULT_CONFIG_FILE)
     regions_parser.add_argument("provider", nargs="?", default=None,
                                 help="Provider (pia or proton). Auto-detects from config if not specified")
     regions_parser.add_argument("--pf", "--port-forward", dest="port_forward", action="store_true",
@@ -2700,6 +2731,7 @@ Examples:
 
     # autoselect command
     autoselect_parser = subparsers.add_parser("autoselect", help="Find fastest region/country")
+    autoselect_parser.add_argument('--config', default=DEFAULT_CONFIG_FILE)
     autoselect_parser.add_argument("-s", "--servers", action="store_true",
                                    help="Test individual servers instead of regions/countries")
     autoselect_parser.add_argument("-r", "--region", type=str, default=None,
@@ -2754,6 +2786,7 @@ Examples:
 
     # Route to command
     commands = {
+        'profiles': cmd_profiles,
         "init": cmd_init,
         "status": cmd_status,
         "ip": cmd_ip,

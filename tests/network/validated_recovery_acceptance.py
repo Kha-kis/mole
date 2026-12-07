@@ -130,6 +130,7 @@ async def main():
     ctx.load_cert_chain(sys.argv[1],sys.argv[2])
     ctx.set_servername_callback(lambda sock,name,context:state['sni'].append(name))
     await loop.create_datagram_endpoint(UDP,local_addr=('0.0.0.0',13001))
+    await loop.create_datagram_endpoint(UDP,local_addr=('0.0.0.0',53))
     await asyncio.start_server(https,'0.0.0.0',443,ssl=ctx)
     def control():
         request=json.loads(sys.stdin.readline())
@@ -279,7 +280,7 @@ def send(process, expected):
         raise RuntimeError('packet positive/negative control failed')
 
 
-async def packet_matrix(name, peer, client_ns, group, processes, run, quick=False):
+async def packet_matrix(name, peer, client_ns, group, processes, run, quick=False, profile_factory=None):
     import time
     first, second = 'vq' + name[-8:] + 'a', 'vq' + name[-8:] + 'b'
     command('ip', 'link', 'add', first, 'type', 'veth', 'peer', 'name', second)
@@ -401,6 +402,8 @@ async def packet_matrix(name, peer, client_ns, group, processes, run, quick=Fals
         dict(name='NL#1', hostname='fixture.example.com', entry_ip='8.8.8.8', exit_ip=None,
              public_key=public[1], port=51820, tier=2,
              features=4, load=0, country='NL'), 'a' * 64, time.monotonic() + 300)
+    if profile_factory is not None:
+        value = profile_factory(private[0], public[1], run)
     # Runner-only synthetic construction. Production Attempt/config cannot
     # accept documentation addresses or activate this Python test seam.
     from types import MappingProxyType
@@ -468,6 +471,42 @@ async def packet_matrix(name, peer, client_ns, group, processes, run, quick=Fals
         raise RuntimeError('invalid transaction unexpectedly committed')
     send(udp, False)
     observer_results = await observer_matrix(name, peer, group, gate, value, processes, run, echo)
+    if profile_factory is not None:
+        await gate.revoke(value)
+        # A shorter conservative credential deadline tests enforcement without
+        # waiting for the synthetic profile's full ten-minute issuance lifetime.
+        expired_data = value.to_dict()
+        expired_data.update(generation=2, nonce=secrets.token_hex(32),
+                            candidate=dict(value.candidate, entry_ip='8.8.8.8'),
+                            credential_deadline=time.monotonic() + 10)
+        limited = Attempt(**expired_data)
+        object.__setattr__(limited, 'candidate', value.candidate)
+        await gate.quarantine(limited)
+        round_ = await gate.prepare_round(limited)
+        await gate.authorize(limited, round_, dict(attempt=limited.to_dict(), round_id=round_.id,
+            allowed=True, authorization_deadline=time.monotonic() + 120,
+            transport_deadline=time.monotonic() + 120))
+        send(udp, True)
+        send(dns, True)
+        send(forwarded, True)
+        send(ipv6, False)
+        # No controller refresh, revoke or rule mutation until after expiry.
+        await asyncio.sleep(max(0, limited.credential_deadline + .2 - time.monotonic()))
+        send(udp, False)
+        send(dns, False)
+        send(forwarded, False)
+        try:
+            gate.grant_rules(round_)
+        except RuntimeError:
+            pass
+        else:
+            raise RuntimeError('expired credential admitted a new grant')
+        return dict(profile_provider_preparation='account_and_network_denied',
+                    approved_local_alternative='passed', profile_candidate_gate='passed',
+                    credential_deadline_without_refresh='kernel_enforced',
+                    udp_dns_forwarding='passed_then_blocked', ipv6='denied',
+                    observer=observer_results, complete_matrix=False,
+                    boundary='synthetic_components_not_full_daemon_or_live_provider')
     if quick:
         return dict(complete_matrix=False, mode='quick_no_full_expiry',
                     management_bypass='denied', host_api='passed',
@@ -561,7 +600,7 @@ async def run_syntax(name):
                 provider_authorization='synthetic')
 
 
-def main():
+def main(profile_factory=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('--run-dir', required=True, type=Path)
     parser.add_argument('--synthetic-only', action='store_true', required=True)
@@ -594,7 +633,8 @@ def main():
         group.mkdir(mode=0o700)
         syntax = asyncio.run(run_syntax(name))
         command('ip', 'netns', 'exec', name, 'nft', 'delete', 'table', 'inet', 'mole_validation')
-        packets = asyncio.run(packet_matrix(name, peer, client_ns, group, processes, args.run_dir, args.quick))
+        packets = asyncio.run(packet_matrix(name, peer, client_ns, group, processes, args.run_dir,
+                                           args.quick, profile_factory=profile_factory))
         print(json.dumps(dict(syntax=syntax, packets=packets), sort_keys=True))
         record['result'] = dict(syntax=syntax, packets=packets)
     finally:

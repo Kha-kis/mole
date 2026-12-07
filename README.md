@@ -360,7 +360,54 @@ PROTON_NETSHIELD=2  # Block malware + ads + trackers
 ```
 
 #### Certificate Persistence
-ProtonVPN certificates are valid for 1 year and are automatically reused across restarts. The certificate is stored in `/var/lib/mole/proton_certificate.json`.
+In legacy account-API mode, Mole reuses a saved certificate while its recorded
+provider expiry remains valid. Do not infer a fixed lifetime from a key or file
+age. The legacy record is `/var/lib/mole/proton_certificate.json`; account API
+availability may still affect reconnection. Provisioned mode instead uses the
+explicit import/expiry workflow below and never renews credentials silently.
+
+### Provisioned Proton Profiles (Recommended)
+
+Use `PROTON_CONNECTION_MODE=provisioned` for new Proton setups. Existing configs
+with no mode retain account-API behavior and receive a migration warning; PIA
+behavior is unchanged. This is one provider path inside the same daemon, not
+a second VPN or qBittorrent service.
+
+The retained API adapter defaults to core identity 6.2.0; an explicit
+`PROTON_CLIENT_VERSION` override still wins. This compatibility setting is not
+a dependency of profile mode.
+
+Routine startup/recovery uses only approved imported profiles. It does not need
+the optional Proton SDK, account credentials, an app-version identity, catalogue
+access or certificate registration. Account-assisted renewal is not implemented:
+obtain replacement credentials from the provider and import them deliberately.
+
+Prerequisites include nftables/cgroup-v2 enforcement, a trusted exit validator
+advertising `provisioned_profiles_v1`, an explicitly delegated probe cgroup, and
+private profile metadata. V1 supports one IPv4 peer per profile, an IPv4 /32
+address, IPv4 default routing and a literal endpoint on UDP 51820. It rejects
+unsupported fields/hooks instead of executing them; provider DNS/MTU metadata
+cannot override Mole policy. See the [profile contract](specs/002-proton-provisioned-wireguard/contracts/profiles.md)
+and [data model](specs/002-proton-provisioned-wireguard/data-model.md).
+
+```text
+mole profiles import --manifest /private/import/manifest.json
+mole profiles inspect --bundle REVISION --json
+mole profiles activate --bundle REVISION
+```
+
+Import only stages private files. Activate queues a daemon-owned bounded trial,
+not a claim of connectivity; inspect/status show its outcome. Failed activation
+restores a still-valid, authorized previous profile or remains blocked. Expired
+credentials never qualify workload access, even if the encrypted interface
+remains present. Warnings occur at 30/14/7/1 days; unknown expiry is rejected.
+
+New `mole init` recommends profile mode when Proton is selected and leaves
+services stopped until profiles and prerequisites are ready. Fresh installs do
+not install the account SDK unless `install.sh --legacy-proton-api` is explicit.
+`install.sh --upgrade` still skips dependencies and init, preserves configuration
+and leaves restart to the operator. Never rerun init to silently migrate a live
+config; preserve a private rollback copy and follow the validation guide.
 
 #### Port Change Notifications
 When using NAT-PMP port forwarding, MOLE warns you if your port changes:

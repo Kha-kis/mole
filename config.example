@@ -44,7 +44,17 @@ PIA_REGION=ca_toronto
 # ═══════════════════════════════════════════════════════════════════
 # ProtonVPN Settings
 # ═══════════════════════════════════════════════════════════════════
-# To use ProtonVPN, set VPN_PROVIDER=proton above
+# To use ProtonVPN, set VPN_PROVIDER=proton above.
+# Recommended new setup: imported profiles; no account credentials required.
+# PROTON_CONNECTION_MODE=provisioned
+# PROTON_PROFILE_DIR=/var/lib/mole/profiles
+# PROTON_EXIT_VALIDATOR=/usr/local/libexec/mole-exit-validator
+# PROTON_VALIDATION_CGROUP_ROOT=/sys/fs/cgroup/mole-probes
+# Obtain profiles/expiry evidence separately, import, then queue activation.
+# An exit validator must advertise provisioned_profiles_v1 before activation.
+# Existing configurations without a connection mode retain legacy account API.
+# Explicit legacy mode (requires optional proton-client):
+# PROTON_CONNECTION_MODE=api
 
 # PROTON_USER=your_proton_email
 # PROTON_PASS=your_proton_password

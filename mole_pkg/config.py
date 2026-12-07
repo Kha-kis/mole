@@ -16,6 +16,7 @@ from .constants import (
     DEFAULT_CONFIG_DIR,
     DEFAULT_STATE_DIR,
     DEFAULT_WG_CONF,
+    DEFAULT_PROTON_CLIENT_VERSION,
 )
 
 
@@ -88,7 +89,7 @@ class Config:
 
     @property
     def proton_client_version(self) -> str:
-        return validate_proton_client_version(self.get('PROTON_CLIENT_VERSION', '4.19.1'))
+        return validate_proton_client_version(self.get('PROTON_CLIENT_VERSION', DEFAULT_PROTON_CLIENT_VERSION))
 
     @property
     def proton_recovery_mode(self) -> str:

@@ -456,12 +456,18 @@ class ProfileStore:
     @_fixed_errors
     def inspect(self, revision: Optional[str], now_wall: float) -> Dict[str, Any]:
         now = _number(now_wall)
-        current = self._optional('current.json')
+        current = self._current_record()
+        pending = self.read_activation()
+        receipt = self._optional('activation-result.json') or {}
+        activation_status = pending.phase if pending is not None else receipt.get('status', 'unconfigured')
+        if activation_status not in ('requested', 'trial', 'unconfigured', 'committed', 'rolled_back', 'blocked'):
+            raise ProfileError()
         selected = revision or (current or {}).get('revision')
         if selected is None:
-            return {'revision': None, 'profiles': [], 'activation_status': 'unconfigured'}
+            return {'revision': None, 'profiles': [], 'activation_status': activation_status}
         bundle = _bundle(self.root, selected, now, self.owner_uid)
-        return dict(revision=bundle.revision, preferred_id=bundle.preferred_id, profiles=[
+        return dict(revision=bundle.revision, preferred_id=bundle.preferred_id,
+                    activation_status=activation_status, profiles=[
             dict(id=r.id, expires_at=r.expires_at, status='expired' if now >= r.expires_at else 'valid')
             for r in bundle.profiles])
 

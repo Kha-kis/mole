@@ -108,25 +108,25 @@ with self.assertRaisesRegex(ValueError, '^profile_invalid$'):
     parse_profile(VALID_PROFILE + '\n[Peer]\nPublicKey = duplicate\n')
 ```
 
-- [ ] Write `ProfileParsing.test_one_peer_without_hooks`: canonical synthetic
+- [x] Write `ProfileParsing.test_one_peer_without_hooks`: canonical synthetic
   input parses; duplicate/unknown keys, defaults/interpolation, extra sections,
   hooks, non-IPv4/default routes, non-51820 endpoint, malformed keys and oversized
   input raise fixed `profile_invalid`, without input/key values in error/repr.
-- [ ] Write `ProfileStoreSafety.test_hostile_paths_and_interrupted_publish`:
+- [x] Write `ProfileStoreSafety.test_hostile_paths_and_interrupted_publish`:
   symlink/FIFO/traversal, wrong owner, unsafe ancestors, duplicate JSON keys,
   NaN/bool numbers and source mutation reject. Fault-inject copy/fsync/rename;
   current pointer and accepted bundle bytes remain unchanged on failure.
-- [ ] Write `ProfileClock.test_nonextending_validity`: expiry 2000, wall 1000,
+- [x] Write `ProfileClock.test_nonextending_validity`: expiry 2000, wall 1000,
   monotonic 10 gives deadline 1010; later clock rollback never increases it.
   Persisted future wall watermark blocks after restart; relabeling same-key
   expiry without checked renewal evidence cannot grant a new lifetime.
-- [ ] Run `python3 -B -m unittest tests.test_profiles -v`; reproduce meaningful
+- [x] Run `python3 -B -m unittest tests.test_profiles -v`; reproduce meaningful
   feature failures before implementing the parser/store.
-- [ ] Implement strict ConfigParser/duplicate-detecting JSON and bounded trusted
+- [x] Implement strict ConfigParser/duplicate-detecting JSON and bounded trusted
   descriptor reads. Derive credential public identity via `wg pubkey`, timeout
   5 seconds, key on stdin, stderr suppressed. Use private files, fsync/rename,
   immutable revisions and short flock; never hold the lock over awaited I/O.
-- [ ] Run targeted tests green; commit only scoped source/tests and reviewed
+- [x] Run targeted tests green; commit only scoped source/tests and reviewed
   feature documents, no real profiles or disposable payloads.
 
 ## Task 2: Explicit Configuration And Shared Transport
@@ -139,22 +139,22 @@ extend existing provider/lease tests.
 `Config.proton_profile_dir: str`, `ProtonTransportProvider(VPNProvider)`.
 Preserve factory signature, legacy provider export and existing lease methods.
 
-- [ ] Write `ProfileConfiguration.test_explicit_mode_without_credentials`:
+- [x] Write `ProfileConfiguration.test_explicit_mode_without_credentials`:
   absent/api mode keeps validation with one warning; provisioned needs no
   account/version/SDK but does require store/gate/validator prerequisites.
   Unknown mode rejects. Pin literal config and MOLE_ overrides.
-- [ ] Write `ProfileImports.test_broken_sdk_is_not_imported`: fresh interpreter
+- [x] Write `ProfileImports.test_broken_sdk_is_not_imported`: fresh interpreter
   forbids any proton import; profile/PIA help/config/provider paths still work.
   Existing public legacy provider import remains supported separately.
-- [ ] Run the new suite red, plus `tests.test_providers`,
+- [x] Run the new suite red, plus `tests.test_providers`,
   `tests.test_port_forward_renewal`, `tests.test_independent_lease_renewal` to
   record the pre-refactor compatibility baseline.
-- [ ] Extract only common selection/policy/NAT-PMP code into the transport base,
+- [x] Extract only common selection/policy/NAT-PMP code into the transport base,
   retaining delegates where old public/test patch paths require them. Keep
   account operations entirely in the API adapter. Use lazy provider imports;
   split mode-specific credential/gate validation. A single profile may use
   validated enforcement without enabling multi-server failover.
-- [ ] Run the same suites green; verify unchanged port/lease deadlines and PIA
+- [x] Run the same suites green; verify unchanged port/lease deadlines and PIA
   semantics. Commit the bounded refactor/configuration change.
 
 ## Task 3: Local Account-Independent Provider
@@ -165,24 +165,24 @@ Preserve factory signature, legacy provider export and existing lease methods.
 `prepare_recovery`, local `authenticate`, `get_server`, `register_wireguard`,
 `restore_server`, `authorization_current` per the contract.
 
-- [ ] Write `ProfileProvider.test_no_account_calls_on_every_trigger`: forbid
+- [x] Write `ProfileProvider.test_no_account_calls_on_every_trigger`: forbid
   legacy authentication/SDK jobs, session/certificate reads and catalogue access.
   Startup, scheduled renewal, transport/mapping recovery and explicit restart
   make zero calls and never instantiate the API adapter as a fallback.
-- [ ] Write `ProfileProvider.test_finite_approved_candidates`: use only bundle/
+- [x] Write `ProfileProvider.test_finite_approved_candidates`: use only bundle/
   allowlist intersection, remain pinned when failover is disabled, count each
   physical endpoint once, respect cooldown/attempt bounds. No usable candidate
   means explicit exhaustion, not country-wide discovery.
-- [ ] Write `ProfileProvider.test_private_render_and_binding`: output matches
+- [x] Write `ProfileProvider.test_private_render_and_binding`: output matches
   approved IP/key/address/default route/keepalive; provider DNS/MTU cannot override
   Mole policy, and keys reach no logs/argv. Same-endpoint new credentials change
   scope. Missing expiry or changed endpoint/key rejects, never auto-resolves.
-- [ ] Run `python3 -B -m unittest tests.test_profile_provider -v` red.
-- [ ] Implement only local preparation/rendering. Generalize orchestrator type
+- [x] Run `python3 -B -m unittest tests.test_profile_provider -v` red.
+- [x] Implement only local preparation/rendering. Generalize orchestrator type
   checks to the transport boundary where shared behavior is real; preserve
   API-specific operations in the legacy adapter. Manifest declarations do not
   become fabricated online entitlement or live connectivity evidence.
-- [ ] Run targeted plus all existing recovery/provider/policy suites green;
+- [x] Run targeted plus all existing recovery/provider/policy suites green;
   commit independently tested local and legacy behavior.
 
 ## Task 4: Expiry, Authorization And Readiness Enforcement
@@ -200,28 +200,28 @@ Use `canonical_profile_candidate` for profile attempts. Add
 and require the explicit validator capability in the contract; never invent
 account tier/load metadata to reuse the old candidate parser.
 
-- [ ] Write `ProfileRuntime.test_expiry_closes_before_failover`: at exact expiry
+- [x] Write `ProfileRuntime.test_expiry_closes_before_failover`: at exact expiry
   revoke precedes selection/connect, readiness clears, and expired records are
   not restored. Wall/monotonic rollback cannot extend validity.
-- [ ] Write `ProfileRuntime.test_kernel_grant_cannot_outlive_credentials`:
+- [x] Write `ProfileRuntime.test_kernel_grant_cannot_outlive_credentials`:
   emitted nft fence/grant lifetimes never exceed remaining credential validity.
   Missing/nonfinite/stale identity cannot renew; kernel acceptance later verifies
   enforcement when the controller stops refreshing.
-- [ ] Write `ProfileRuntime.test_component_failures_are_independent`: DNS,
+- [x] Write `ProfileRuntime.test_component_failures_are_independent`: DNS,
   NAT-PMP, client sync and external registration fail with distinct bounded
   recovery owners; unknown required authorization never opens the gate, and
   stale leases never qualify the forwarded port.
-- [ ] Write `ProfileRuntime.test_status_and_warning_thresholds`: exact 30/14/7/1
+- [x] Write `ProfileRuntime.test_status_and_warning_thresholds`: exact 30/14/7/1
   day boundaries, no watchdog-tick spam, existing response fields preserved,
   provisioned discovery source accepted by every reader, stale expiry rejected.
-- [ ] Write `ProfileRuntime.test_validator_schema_compatibility`: old API
+- [x] Write `ProfileRuntime.test_validator_schema_compatibility`: old API
   attempt payloads remain byte-for-byte stable; profile mode rejects an old
   validator before changing the active tunnel and uses the capability-checked
   profile mapping without fictitious account metadata.
-- [ ] Run new tests red; implement validity checks on admission/refresh and in
+- [x] Run new tests red; implement validity checks on admission/refresh and in
   supervision, kernel deadline caps and allowlisted state readers. Keep existing
   probing cancellation/failure diagnostics and old API/PIA behavior intact.
-- [ ] Run targeted plus validation, killswitch, DNS, API and readiness suites
+- [x] Run targeted plus validation, killswitch, DNS, API and readiness suites
   green. Commit after generation/permission tests pass.
 
 ## Task 5: Activation And Revalidated Rollback
@@ -232,23 +232,23 @@ create `tests/test_profile_activation.py`.
 consumes store request/CAS/finish methods. Existing two-second watcher consumes
 the new request; the renewal owner serializes trial/rollback and reconnection.
 
-- [ ] Write `ProfileActivation.test_import_is_nonmutating`: staging never changes
+- [x] Write `ProfileActivation.test_import_is_nonmutating`: staging never changes
   active config/gate/pointer; simultaneous requests return profile_store_conflict.
-- [ ] Write `ProfileActivation.test_commit_after_complete_acceptance`: publish
+- [x] Write `ProfileActivation.test_commit_after_complete_acceptance`: publish
   current only after required transport/DNS/forwarding/client/authorization/hook
   evidence; stale completions cannot commit a new generation. Cancel at every
   await and assert no false acceptance or orphan probe process.
-- [ ] Write `ProfileActivation.test_crash_and_rollback_matrix`: before trial,
+- [x] Write `ProfileActivation.test_crash_and_rollback_matrix`: before trial,
   during connect, after acceptance/before pointer and after commit all restart
   deterministically. Revalidate prior profile; expired/revoked/missing prior
   material stays blocked, never falls back to account login.
-- [ ] Write `ProfileActivation.test_budget_includes_rollback`: hung activation/
+- [x] Write `ProfileActivation.test_budget_includes_rollback`: hung activation/
   restore completes within the configured total cycle, lease supervision stays
   live and no qBittorrent restart or speed-setting method is called.
-- [ ] Run tests red; implement private journal, reserved rollback time, drained
+- [x] Run tests red; implement private journal, reserved rollback time, drained
   validation before scope changes and CAS/fsync publication. No file lock is
   held across network waits; incomplete transactions never inherit open grants.
-- [ ] Run activation, bounded lifecycle, cancellation, command ownership and
+- [x] Run activation, bounded lifecycle, cancellation, command ownership and
   recovery orchestration suites green; commit transaction behavior.
 
 ## Task 6: Public CLI, Migration And Acceptance Tooling
@@ -319,5 +319,5 @@ Planning itself satisfies no implementation or production acceptance criterion.
 
 Interfaces match the contract and each Review Focus item has a named test owner.
 Deferred: provider-facing renewal/login client, IPv6 profiles, dynamic endpoint
-discovery, unrelated router optimization and cleanup. Execution awaits owner
-review of this plan.
+discovery, unrelated router optimization and cleanup. Owner approved native
+execution; implementation is undergoing final independent review.

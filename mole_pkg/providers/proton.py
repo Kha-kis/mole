@@ -25,6 +25,7 @@ except ImportError:
     ProtonAPISession = None
 
 from ..config import Config, validate_proton_client_version
+from ..constants import DEFAULT_PROTON_CLIENT_VERSION
 from .proton_transport import ProtonTransportProvider
 from ..recovery import ApprovedServerPolicy
 from ..utils import (
@@ -41,7 +42,7 @@ from ..utils import (
 
 # Proton API configuration
 PROTON_API_URL = "https://account.protonvpn.com/api"
-PROTON_CLIENT_VERSION = "4.19.1"
+PROTON_CLIENT_VERSION = DEFAULT_PROTON_CLIENT_VERSION
 PROTON_APP_VERSION = f"linux-vpn@{PROTON_CLIENT_VERSION}"
 PROTON_USER_AGENT = f"ProtonVPN/{PROTON_CLIENT_VERSION} (Linux)"
 SDK_API_OPERATIONS = {('/vpn/logicals', 'GET'),
