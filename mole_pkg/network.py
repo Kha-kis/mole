@@ -99,13 +99,26 @@ class ValidationGate:
 
     def round_rules(self, round_):
         fence, grant = self._names(round_)
-        return (f'add set {self.TABLE} {fence} {{ type mark; flags timeout; timeout 90s; }}\n'
-                f'add element {self.TABLE} {fence} {{ 0 timeout 90s }}\n'
-                f'add set {self.TABLE} {grant} {{ type mark; flags timeout; timeout 90s; }}\n')
+        ttl = round_.fence_max_ttl
+        return (f'add set {self.TABLE} {fence} {{ type mark; flags timeout; timeout {ttl}s; }}\n'
+                f'add element {self.TABLE} {fence} {{ 0 timeout {ttl}s }}\n'
+                f'add set {self.TABLE} {grant} {{ type mark; flags timeout; timeout {ttl}s; }}\n')
+
+    @staticmethod
+    def _credential_ttl(attempt):
+        if attempt.credential_deadline is None:
+            return 90
+        # A gate mutation is bounded by five seconds. Reserve that entire
+        # acknowledgement window so the kernel timer cannot cross key expiry.
+        ttl = int(min(90, attempt.credential_deadline - time.monotonic() - 5))
+        if ttl < 1:
+            raise RuntimeError('credential validity cannot cover gate mutation')
+        return ttl
 
     def grant_rules(self, round_):
         fence, grant = self._names(round_)
-        commands = [f'add element {self.TABLE} {grant} {{ 0 timeout 90s }}',
+        ttl = min(round_.fence_max_ttl, self._credential_ttl(round_.attempt))
+        commands = [f'add element {self.TABLE} {grant} {{ 0 timeout {ttl}s }}',
                     f'flush chain {self.TABLE} workload']
         # A late grant has no effect after the independently established fence.
         for direction in ('oifname', 'iifname'):
@@ -163,10 +176,11 @@ class ValidationGate:
         import secrets
         async with self.lock:
             self._current(attempt)
-            round_ = ValidationRound(secrets.token_hex(32), attempt, 0)
+            ttl = self._credential_ttl(attempt)
+            round_ = ValidationRound(secrets.token_hex(32), attempt, 0, ttl)
             await self._command(self.round_rules(round_))
             acknowledged = time.monotonic()
-            round_ = ValidationRound(round_.id, attempt, acknowledged)
+            round_ = ValidationRound(round_.id, attempt, acknowledged, ttl)
             await self._verify_base()
             self.round = round_
             self._known_rounds.append(round_)
@@ -181,7 +195,8 @@ class ValidationGate:
             if (round_ is None or self.round != round_ or evidence.get('attempt') != attempt.to_dict() or
                     evidence.get('round_id') != round_.id or evidence.get('allowed') is not True or
                     min(evidence.get('authorization_deadline', 0), evidence.get('transport_deadline', 0)) <
-                    round_.acknowledged_mono + 90 or time.monotonic() >= round_.acknowledged_mono + 90):
+                    round_.acknowledged_mono + round_.fence_max_ttl or
+                    time.monotonic() >= round_.acknowledged_mono + round_.fence_max_ttl):
                 raise RuntimeError('invalid gate evidence')
             await self._command(self.grant_rules(round_))
             entries = await self._verify_base()
@@ -190,7 +205,7 @@ class ValidationGate:
                 sets = [x['set'] for x in entries if 'set' in x and x['set'].get('name') == name]
                 if len(sets) != 1 or not sets[0].get('elem'):
                     raise RuntimeError('validation permit not verified')
-            self.deadline = round_.acknowledged_mono + 90
+            self.deadline = round_.acknowledged_mono + round_.fence_max_ttl
             self.active_round = round_
             keep = set(self._names(round_)) | {'p_' + round_.id[:24]}
             obsolete = [entry['set']['name'] for entry in entries if 'set' in entry and

@@ -13,7 +13,7 @@ import sys
 import time
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Mapping
+from typing import Any, Mapping, Optional
 
 from .discovery import HEX, canonical_candidate, public_ipv4
 from .utils import log
@@ -75,6 +75,9 @@ def configuration_digest(config):
     values = {key: config.get(key, '') for key in (
         'VPN_PROVIDER', 'PROTON_FAILOVER_SERVERS', 'PROTON_SERVER', 'PROTON_TIER',
         'PROTON_PREFER_P2P', 'PORT_FORWARD', 'NETNS_NAME', 'PROTON_RECOVERY_MODE')}
+    if config.get('PROTON_CONNECTION_MODE', 'api') == 'provisioned':
+        values.update(PROTON_CONNECTION_MODE='provisioned',
+                      PROTON_PROFILE_DIR=config.get('PROTON_PROFILE_DIR', ''))
     return hashlib.sha256(json.dumps(values, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
@@ -190,6 +193,16 @@ class ExitValidator:
             raise ValueError('invalid validator policy revision')
         return revision
 
+    async def describe_profiles(self, config_digest: str, deadline: float) -> str:
+        executable = trusted_executable(self.config.get('PROTON_EXIT_VALIDATOR', ''))
+        reply = await bounded_json_command([executable],
+            dict(operation='describe', config_digest=config_digest), deadline - time.monotonic())
+        revision, capabilities = reply.get('policy_revision'), reply.get('capabilities')
+        if (not isinstance(revision, str) or not HEX.fullmatch(revision) or
+                not isinstance(capabilities, list) or 'provisioned_profiles_v1' not in capabilities):
+            raise ValueError('validator does not support provisioned profiles')
+        return revision
+
     def _create_cgroup(self, attempt, round_):
         root = validate_cgroup_root(self.config.get('PROTON_VALIDATION_CGROUP_ROOT', ''))
         group = root / ('mole-probe-' + round_.id[:24])
@@ -287,6 +300,7 @@ class Attempt:
     candidate: Mapping[str, Any]
     policy_revision: str
     deadline: float
+    credential_deadline: Optional[float] = None
 
     def __post_init__(self):
         if (not isinstance(self.process_identity, str) or not 1 <= len(self.process_identity) <= 256 or
@@ -299,12 +313,23 @@ class Attempt:
         _finite(self.deadline)
         if not isinstance(self.candidate, Mapping):
             raise ValueError('invalid candidate mapping')
-        object.__setattr__(self, 'candidate', MappingProxyType(canonical_candidate(dict(self.candidate))))
+        if self.candidate.get('source') == 'provisioned':
+            from .profiles import canonical_profile_candidate
+            _finite(self.credential_deadline, 1)
+            candidate = canonical_profile_candidate(dict(self.candidate))
+        else:
+            if self.credential_deadline is not None:
+                raise ValueError('unexpected credential deadline')
+            candidate = canonical_candidate(dict(self.candidate))
+        object.__setattr__(self, 'candidate', MappingProxyType(candidate))
 
     def to_dict(self):
-        return dict(process_identity=self.process_identity, generation=self.generation,
+        value = dict(process_identity=self.process_identity, generation=self.generation,
                     nonce=self.nonce, candidate=dict(self.candidate),
                     policy_revision=self.policy_revision, deadline=self.deadline)
+        if self.credential_deadline is not None:
+            value['credential_deadline'] = self.credential_deadline
+        return value
 
 
 @dataclass(frozen=True)
@@ -317,7 +342,8 @@ class ValidationRound:
     def __post_init__(self):
         if (not isinstance(self.id, str) or not HEX.fullmatch(self.id) or
                 not isinstance(self.attempt, Attempt) or type(self.fence_max_ttl) is not int or
-                self.fence_max_ttl != 90):
+                not 1 <= self.fence_max_ttl <= 90 or
+                (self.attempt.credential_deadline is None and self.fence_max_ttl != 90)):
             raise ValueError('invalid validation round')
         _finite(self.acknowledged_mono)
 
