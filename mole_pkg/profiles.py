@@ -16,6 +16,7 @@ import shutil
 import stat
 import subprocess
 from typing import Any, Dict, Optional, Tuple
+import time
 
 
 MAX_BYTES = 65536
@@ -263,6 +264,21 @@ class ProfileBundle:
     profiles: Tuple[ProfileRecord, ...]
 
 
+@dataclass(frozen=True)
+class ActivationRequest:
+    nonce: str
+    revision: str
+    expected_generation: int
+    previous_revision: Optional[str]
+    previous_profile_id: Optional[str]
+    phase: str = 'requested'
+
+    def to_dict(self):
+        return dict(schema=1, nonce=self.nonce, revision=self.revision,
+            expected_generation=self.expected_generation, previous_revision=self.previous_revision,
+            previous_profile_id=self.previous_profile_id, phase=self.phase)
+
+
 def _record(row, raw, now, importing):
     required = {'id', 'server_name', 'hostname', 'country', 'file', 'endpoint_ip',
                 'endpoint_port', 'peer_public_key', 'expires_at', 'expiry_evidence', 'p2p', 'natpmp'}
@@ -448,3 +464,123 @@ class ProfileStore:
         return dict(revision=bundle.revision, preferred_id=bundle.preferred_id, profiles=[
             dict(id=r.id, expires_at=r.expires_at, status='expired' if now >= r.expires_at else 'valid')
             for r in bundle.profiles])
+
+    def _current_record(self):
+        value = self._optional('current.json')
+        if value is None:
+            return None
+        if (set(value) != {'schema', 'revision', 'profile_id', 'generation'} or
+                type(value['schema']) is not int or value['schema'] != 1 or
+                not isinstance(value['revision'], str) or not REVISION.fullmatch(value['revision']) or
+                not isinstance(value['profile_id'], str) or not ID.fullmatch(value['profile_id']) or
+                type(value['generation']) is not int or not 1 <= value['generation'] < 2**63):
+            raise ProfileError()
+        return value
+
+    @_fixed_errors
+    def request_activation(self, revision: str, expected_generation: int) -> str:
+        now = time.time()
+        bundle = _bundle(self.root, revision, now, self.owner_uid)
+        if not any(r.id == bundle.preferred_id and r.expires_at > now for r in bundle.profiles):
+            raise ProfileError('profile_expired')
+        if type(expected_generation) is not int or expected_generation < 0:
+            raise ProfileError()
+        with self._lock():
+            self._clock(now)
+            current = self._current_record()
+            if self._optional('activation.json') is not None or (current or {}).get('generation', 0) != expected_generation:
+                raise ProfileError('profile_store_conflict')
+            request = ActivationRequest(secrets.token_hex(16), revision, expected_generation,
+                (current or {}).get('revision'), (current or {}).get('profile_id'))
+            _atomic(self.root / 'activation.json', request.to_dict(), self.owner_uid)
+        return request.nonce
+
+    @_fixed_errors
+    def read_activation(self) -> Optional[ActivationRequest]:
+        data = self._optional('activation.json')
+        if data is None:
+            return None
+        fields = {'schema', 'nonce', 'revision', 'expected_generation', 'previous_revision', 'previous_profile_id', 'phase'}
+        if (set(data) != fields or type(data['schema']) is not int or data['schema'] != 1 or
+                type(data['expected_generation']) is not int or not 0 <= data['expected_generation'] < 2**63 or
+                not isinstance(data['nonce'], str) or not REVISION.fullmatch(data['nonce']) or
+                not isinstance(data['revision'], str) or not REVISION.fullmatch(data['revision']) or
+                data['phase'] not in ('requested', 'trial')):
+            raise ProfileError()
+        if data['expected_generation'] == 0:
+            if data['previous_revision'] is not None or data['previous_profile_id'] is not None:
+                raise ProfileError()
+        elif (not isinstance(data['previous_revision'], str) or not REVISION.fullmatch(data['previous_revision']) or
+              not isinstance(data['previous_profile_id'], str) or not ID.fullmatch(data['previous_profile_id'])):
+            raise ProfileError()
+        return ActivationRequest(**{key: value for key, value in data.items() if key != 'schema'})
+
+    def _check_activation_owner(self, request):
+        if self.read_activation() != request:
+            raise ProfileError('profile_store_conflict')
+        current = self._current_record()
+        previous = dict(schema=1, revision=request.previous_revision,
+                        profile_id=request.previous_profile_id, generation=request.expected_generation)
+        if current != (previous if request.previous_revision is not None else None):
+            raise ProfileError('profile_store_conflict')
+
+    @_fixed_errors
+    def begin_activation(self, request: ActivationRequest) -> ActivationRequest:
+        with self._lock():
+            self._check_activation_owner(request)
+            if request.phase != 'requested':
+                raise ProfileError('profile_store_conflict')
+            trial = ActivationRequest(request.nonce, request.revision, request.expected_generation,
+                                      request.previous_revision, request.previous_profile_id, 'trial')
+            _atomic(self.root / 'activation.json', trial.to_dict(), self.owner_uid)
+            return trial
+
+    @_fixed_errors
+    def finish_activation(self, request: ActivationRequest, accepted: bool,
+                          profile_id: Optional[str], reason: str) -> None:
+        if type(accepted) is not bool or reason not in ('accepted', 'profile_activation_failed', 'cancelled', 'interrupted'):
+            raise ProfileError()
+        with self._lock():
+            if self.read_activation() != request:
+                raise ProfileError('profile_store_conflict')
+            current = self._current_record()
+            generation = (current or {}).get('generation', 0)
+            prior_matches = ((current is None and request.expected_generation == 0) or
+                (current is not None and generation == request.expected_generation and
+                 current['revision'] == request.previous_revision and current['profile_id'] == request.previous_profile_id))
+            interrupted_commit = (request.phase == 'trial' and current is not None and
+                generation == request.expected_generation + 1 and current['revision'] == request.revision)
+            if not prior_matches and not (not accepted and interrupted_commit):
+                raise ProfileError('profile_store_conflict')
+            if accepted:
+                if request.phase != 'trial':
+                    raise ProfileError()
+                bundle = _bundle(self.root, request.revision, time.time(), self.owner_uid)
+                if not any(r.id == profile_id and r.expires_at > time.time() for r in bundle.profiles):
+                    raise ProfileError()
+                _atomic(self.root / 'current.json', dict(schema=1, revision=request.revision,
+                    profile_id=profile_id, generation=request.expected_generation + 1), self.owner_uid)
+            elif interrupted_commit:
+                if request.previous_revision is None:
+                    (self.root / 'current.json').unlink()
+                else:
+                    _atomic(self.root / 'current.json', dict(schema=1, revision=request.previous_revision,
+                        profile_id=request.previous_profile_id, generation=generation + 1), self.owner_uid)
+            outcome = 'committed' if accepted else 'rolled_back' if request.previous_revision is not None else 'blocked'
+            _atomic(self.root / 'activation-result.json', dict(schema=1, nonce=request.nonce,
+                status=outcome, reason=reason), self.owner_uid)
+            (self.root / 'activation.json').unlink()
+            fd = _directory(self.root, self.owner_uid)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+
+    @_fixed_errors
+    def mark_activation_blocked(self, nonce: str) -> None:
+        with self._lock():
+            result = self._optional('activation-result.json')
+            if result is None or result.get('nonce') != nonce:
+                raise ProfileError('profile_store_conflict')
+            result['status'] = 'blocked'
+            _atomic(self.root / 'activation-result.json', result, self.owner_uid)

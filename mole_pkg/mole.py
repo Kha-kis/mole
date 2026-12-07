@@ -186,8 +186,14 @@ class Mole:
         # Lease maintenance must already run while initial client updates retry.
         self._keepalive_task = asyncio.create_task(self._keepalive_loop())
 
-        # Initial VPN setup
-        if not await self._full_renewal():
+        pending = self.provider.store.read_activation() if self._profile_mode else None
+        if pending is not None and pending.phase == 'trial':
+            self.provider.store.finish_activation(pending, False, pending.previous_profile_id, 'interrupted')
+            pending = None
+        # Initial setup never inherits an interrupted trial's permission.
+        initial_ready = (await self._activate_profile_bundle(pending) if pending is not None
+                         else await self._full_renewal())
+        if not initial_ready:
             log.error("Initial setup failed, will retry...")
         if self._profile_mode:
             self._profile_validity_task = asyncio.create_task(self._profile_validity_loop())
@@ -1373,6 +1379,12 @@ class Mole:
             try:
                 await asyncio.sleep(2)  # Check every 2 seconds
 
+                if self._profile_mode:
+                    request = self.provider.store.read_activation()
+                    if request is not None:
+                        await self._activate_profile_bundle(request)
+                        continue
+
                 try:
                     mtime = trigger_file.stat().st_mtime
                     if mtime > last_mtime:
@@ -1390,6 +1402,117 @@ class Mole:
                 break
             except Exception as e:
                 log.error(f"Restart watcher error: {e}")
+
+    async def _profile_activation_ready(self):
+        attempt, gate = self._validation_attempt, self._validation_gate
+        now = time.monotonic()
+        if (attempt is None or gate is None or attempt.generation != self.state.generation or
+                dict(attempt.candidate) != self.provider._selected_server or
+                not self.provider.authorization_current(attempt.candidate) or
+                not self.state.tunnel_ready or not self.state.authorization_ready or not self.state.gate_open or
+                min(self.state.tunnel_deadline, self.state.authorization_deadline) <= now or
+                self.state.dns_ready is not True or self.state.dns_deadline <= now or
+                (self.config.port_forward and not self.provider.forwarding_valid()) or
+                (self.torrent is not None and not self.state.client_ready) or
+                (self.config.post_connect_hook and self.state.hook_ready is not True)):
+            return False
+        return await gate.verify_open(attempt)
+
+    async def _activate_profile_bundle(self, request) -> bool:
+        if not self._profile_mode:
+            raise ValueError('profile activation requires provisioned mode')
+        while self._renewal_task is not None and not self._renewal_task.done():
+            await asyncio.shield(self._renewal_task)
+        if self.provider.store.read_activation() != request:
+            return False
+        task = asyncio.create_task(self._activate_profile_bundle_owned(request))
+        self._renewal_task = task
+        try:
+            return await task
+        finally:
+            if self._renewal_task is task and task.done():
+                self._renewal_task = None
+
+    async def _activate_profile_bundle_owned(self, request):
+        store = self.provider.store
+        # Capability rejection must precede any active profile or gate change.
+        try:
+            if self._validator is None:
+                raise ValueError('profile validator unavailable')
+            await self._validator.describe_profiles(self._validation_config_digest(), time.monotonic() + 20)
+        except Exception:
+            store.finish_activation(request, False, request.previous_profile_id, 'profile_activation_failed')
+            self.state.activation_status = 'rejected'
+            self._publish_readiness()
+            return False
+        request = store.begin_activation(request)
+        budget = self.config.proton_recovery_cycle_timeout
+        rollback_budget = min(90, budget / 2)
+        deadline = time.monotonic() + budget
+        trial_deadline = deadline - rollback_budget
+        self.state.activation_status = 'trial'
+        self.provider._trial_revision = request.revision
+        cancelled = None
+        try:
+            async def trial():
+                if not await self._full_renewal_owned('profile_activation'):
+                    return False
+                while time.monotonic() < trial_deadline:
+                    if await self._profile_activation_ready():
+                        return True
+                    await asyncio.sleep(min(.1, max(0, trial_deadline - time.monotonic())))
+                return False
+            if await asyncio.wait_for(trial(), max(.001, trial_deadline - time.monotonic())):
+                selected = self.provider._selected_server
+                store.finish_activation(request, True, selected['profile_id'], 'accepted')
+                self.provider._trial_revision = None
+                self.state.activation_status = 'committed'
+                self._publish_readiness()
+                return True
+        except asyncio.CancelledError as error:
+            cancelled = error
+        except Exception:
+            log.warning('Profile activation failed; attempting bounded rollback')
+
+        async def rollback():
+            await self._stop_validation()
+            self.provider._trial_revision = None
+            store.finish_activation(request, False, request.previous_profile_id,
+                                    'cancelled' if cancelled is not None else 'profile_activation_failed')
+            self.provider._recovery_policy = None
+            restored = False
+            if request.previous_revision is not None and not self.shutdown_event.is_set():
+                restored = await self._full_renewal_owned('profile_rollback')
+                restored = restored and await self._profile_activation_ready()
+            self.state.activation_status = 'rolled_back' if restored else 'blocked'
+            if not restored:
+                await self._stop_validation()
+                self.state.connected = self.state.tunnel_ready = self.state.client_ready = False
+                store.mark_activation_blocked(request.nonce)
+            self._publish_readiness()
+
+        # Drain bounded rollback even if the initiating watcher is cancelled.
+        recovery = asyncio.create_task(asyncio.wait_for(rollback(), max(.001, deadline - time.monotonic())))
+        try:
+            while not recovery.done():
+                try:
+                    await asyncio.shield(recovery)
+                except asyncio.CancelledError as error:
+                    cancelled = cancelled or error
+            recovery.result()
+        except Exception:
+            self.provider._trial_revision = None
+            await self._stop_validation()
+            self.state.connected = self.state.tunnel_ready = self.state.client_ready = False
+            self.state.activation_status = 'blocked'
+            try:
+                store.mark_activation_blocked(request.nonce)
+            except ValueError:
+                log.warning('Profile rollback receipt unavailable')
+            self._publish_readiness()
+        if cancelled is not None:
+            raise cancelled
+        return False
 
     async def _check_health(self) -> bool:
         if self._profile_mode and not await self._enforce_profile_validity():
