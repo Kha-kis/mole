@@ -67,6 +67,7 @@ class VPNState:
     gate_verification_deadline: float = 0.0
     dns_ready: Optional[bool] = None
     dns_deadline: float = 0.0
+    dns_generation: Optional[int] = None
     discovery_source: str = 'none'
     cache_age_seconds: Optional[float] = None
     cache_age_recorded_mono: float = 0.0
@@ -74,6 +75,13 @@ class VPNState:
     recovery_reason: str = 'none'
     forwarding_required: bool = True
     client_required: bool = True
+    connection_mode: str = 'api'
+    profile_id: Optional[str] = None
+    profile_revision: Optional[str] = None
+    credential_expires_at: Optional[float] = None
+    credential_deadline: float = 0.0
+    credential_status: Optional[str] = None
+    activation_status: Optional[str] = None
 
 
 def read_wg_peer_key(config_path: str) -> str:
@@ -124,6 +132,9 @@ def write_runtime_readiness(directory: Path, state: VPNState) -> None:
                  'gate_verification_deadline', 'dns_ready', 'dns_deadline', 'discovery_source',
                  'next_retry_deadline', 'recovery_reason', 'forwarding_required', 'client_required'):
         evidence[name] = getattr(state, name)
+    for name in ('connection_mode', 'profile_id', 'profile_revision', 'credential_expires_at',
+                 'credential_deadline', 'credential_status', 'activation_status', 'dns_generation'):
+        evidence[name] = getattr(state, name)
     age = state.cache_age_seconds
     if age is not None and state.cache_age_recorded_mono:
         age += max(0, time.monotonic() - state.cache_age_recorded_mono)
@@ -173,7 +184,7 @@ def read_runtime_readiness(directory: Path) -> dict:
                           (evidence.get('forwarding_required') is False or forwarding) and
                           (evidence.get('client_required') is False or result['client_ready'])))
             source = evidence.get('discovery_source')
-            result['discovery_source'] = source if source in ('live', 'cache', 'none') else 'none'
+            result['discovery_source'] = source if source in ('live', 'cache', 'none', 'provisioned') else 'none'
             age, observed = evidence.get('cache_age_seconds'), evidence.get('observed_mono')
             if (source == 'cache' and type(age) in (int, float) and math.isfinite(age) and age >= 0 and
                     type(observed) in (int, float) and math.isfinite(observed) and 0 <= observed <= now):
@@ -183,9 +194,24 @@ def read_runtime_readiness(directory: Path) -> dict:
                 result['next_retry_in_seconds'] = max(0, retry - now)
             reasons = ('none', 'connecting', 'transient_discovery', 'no_eligible_candidates', 'pool_cooldown',
                        'transport_failed', 'authorization_denied', 'authorization_unknown', 'enforcement_unavailable',
-                       'dns_failed', 'forwarding_failed', 'client_sync_failed', 'credentials_rejected', 'compatibility_rejected')
+                       'dns_failed', 'forwarding_failed', 'client_sync_failed', 'credentials_rejected', 'compatibility_rejected',
+                       'profile_invalid', 'profile_expired', 'profile_clock_invalid', 'profile_activation_failed')
             reason = evidence.get('recovery_reason')
             result['recovery_reason'] = reason if reason in reasons else 'authorization_unknown'
+        if evidence.get('connection_mode') == 'provisioned':
+            expiry, expiry_mono = evidence.get('credential_expires_at'), evidence.get('credential_deadline')
+            credential_valid = (type(expiry) in (int, float) and math.isfinite(expiry) and time.time() < expiry and
+                type(expiry_mono) in (int, float) and math.isfinite(expiry_mono) and now < expiry_mono and
+                evidence.get('credential_status') in ('valid', 'expiring'))
+            result.update(connection_mode='provisioned', credential_expires_at=expiry,
+                          credential_status=evidence.get('credential_status') if credential_valid else 'invalid')
+            for name in ('profile_id', 'profile_revision', 'activation_status'):
+                value = evidence.get(name)
+                result[name] = value if isinstance(value, str) and re.fullmatch(r'[a-z0-9_-]{1,64}', value) else None
+            if not credential_valid:
+                result.update(workload_ready=False, authorization_ready=False, gate_open=False, client_ready=False)
+            if type(evidence.get('dns_generation')) is not int or evidence['dns_generation'] != generation:
+                result.update(dns_ready=False, workload_ready=False)
         return result
     except (OSError, ValueError, TypeError, KeyError, IndexError):
         return blocked

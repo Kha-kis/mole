@@ -8,28 +8,37 @@
 #   sudo ./install.sh --upgrade   In-place upgrade on a configured host
 #                                 (skips deps, skips `mole init`, leaves the
 #                                 service stopped — operator restarts when ready)
+#   sudo ./install.sh --legacy-proton-api  Install optional legacy account SDK
 #
 
 set -e
 
 # Parse arguments
 MODE="install"
-case "${1:-}" in
+LEGACY_PROTON_API=false
+for argument in "$@"; do
+case "$argument" in
     --upgrade)
         MODE="upgrade"
         ;;
     -h|--help)
-        sed -n '2,11p' "$0"
+        sed -n '2,12p' "$0"
         exit 0
         ;;
-    "")
+    --legacy-proton-api)
+        LEGACY_PROTON_API=true
         ;;
     *)
-        echo "Unknown argument: $1" >&2
+        echo "Unknown argument: $argument" >&2
         echo "Use --help for usage." >&2
         exit 2
         ;;
 esac
+done
+if [ "$MODE" = "upgrade" ] && [ "$LEGACY_PROTON_API" = true ]; then
+    echo '--upgrade does not change dependencies; use --legacy-proton-api only for fresh installation.' >&2
+    exit 2
+fi
 
 # Colors for output
 RED='\033[0;31m'
@@ -118,6 +127,7 @@ install_package "curl" "curl"
 install_package "ip" "iproute2"
 install_package "nsenter" "util-linux"
 install_package "iptables" "iptables"
+install_package "nft" "nftables"
 install_package "python3" "python3"
 install_package "pip3" "python3-pip"
 
@@ -148,12 +158,16 @@ else
     echo -e "  qbittorrent-nox: ${GREEN}installed${NC}"
 fi
 
-# proton-client Python package
+# Only explicitly selected legacy API installations need the account SDK.
+if [ "$LEGACY_PROTON_API" = true ]; then
 if python3 -c "import proton" 2>/dev/null; then
     echo -e "  proton-client: ${GREEN}installed${NC}"
 else
     echo -n "  proton-client (ProtonVPN)... "
     pip3 install proton-client > /dev/null 2>&1 && echo -e "${GREEN}installed${NC}" || echo -e "${YELLOW}failed (install with: pip3 install proton-client)${NC}"
+fi
+else
+    echo '  proton-client: not required for provisioned profiles (legacy opt-in only)'
 fi
 fi  # end: dependency check skipped in --upgrade mode
 

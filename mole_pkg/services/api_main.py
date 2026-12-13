@@ -141,7 +141,7 @@ def format_prometheus_metrics(
             emit('mole_vpn_' + metric, 'gauge', 'Current recovery ' + field + '.',
                  [(None, max(0, _prom_num(vpn_status[field])))])
     source = vpn_status.get('discovery_source')
-    if source in ('live', 'cache', 'none'):
+    if source in ('live', 'cache', 'none', 'provisioned'):
         emit('mole_vpn_discovery_source', 'gauge', 'Current discovery source.',
              [({'source': source}, 1)])
     emit(
