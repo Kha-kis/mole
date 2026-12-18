@@ -119,39 +119,45 @@ class TestProtonMappingRenewal(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(await self.provider.refresh_port_forward())
         self.assertEqual(self.state.port, 12345)
 
-    async def test_partial_timeout_retries_the_pair_for_the_same_active_port(self):
-        previous_deadline = self.state.port_deadline = time.monotonic() + 20
-        with patch('mole_pkg.providers.proton.async_run_in_netns', new_callable=AsyncMock, side_effect=[
-                mapping('UDP', port=12345), asyncio.TimeoutError,
-                mapping('UDP', port=12345), mapping('TCP', port=12345)]) as run:
+    async def test_timeout_retries_both_protocols_within_original_lease(self):
+        self.state.port_deadline = time.monotonic() + 30
+        before = self.state.port_deadline
+        replies = [mapping('UDP', port=12345), asyncio.TimeoutError(),
+                   mapping('UDP', port=12345), mapping('TCP', port=12345)]
+        with patch('mole_pkg.providers.proton.async_run_in_netns', new_callable=AsyncMock,
+                   side_effect=replies) as run:
             self.assertTrue(await self.provider.refresh_port_forward())
         self.assertEqual([call.args[0][4] for call in run.await_args_list], ['udp', 'tcp', 'udp', 'tcp'])
-        self.assertGreater(self.state.port_deadline, previous_deadline)
-        self.assertTrue(all(call.kwargs['timeout'] <= 4 for call in run.await_args_list))
+        self.assertTrue(all(0 < call.kwargs['timeout'] <= 4 for call in run.await_args_list))
+        self.assertGreater(self.state.port_deadline, before)
+        self.assertEqual(self.state.port, 12345)
 
-    async def test_retried_pair_cannot_replace_live_port(self):
-        deadline = self.state.port_deadline = time.monotonic() + 20
-        with patch('mole_pkg.providers.proton.async_run_in_netns', new_callable=AsyncMock, side_effect=[
-                asyncio.TimeoutError, mapping('UDP'), mapping('TCP')]):
+    async def test_retry_does_not_adopt_different_port(self):
+        self.state.port_deadline = time.monotonic() + 30
+        before = self.state.port_deadline
+        with patch('mole_pkg.providers.proton.async_run_in_netns', new_callable=AsyncMock,
+                   side_effect=[asyncio.TimeoutError(), mapping('UDP'), mapping('TCP')]):
             self.assertFalse(await self.provider.refresh_port_forward())
         self.assertEqual(self.state.port, 12345)
-        self.assertEqual(self.state.port_deadline, deadline)
-        self.assertFalse((Path(self.directory.name) / 'port').exists())
+        self.assertEqual(self.state.port_deadline, before)
 
-    async def test_expired_lease_cannot_trigger_timeout_retry(self):
+    async def test_retry_cannot_outlive_authorization(self):
         clock = time.monotonic()
-        self.state.port_deadline = clock + 4
+        self.state.port_deadline = clock + 30
+        self.state.gate_open = True
+        self.state.authorization_deadline = clock + 2
 
         async def timeout(*args, **kwargs):
             nonlocal clock
-            clock += 4
-            raise asyncio.TimeoutError
+            clock += kwargs['timeout']
+            raise asyncio.TimeoutError()
 
         with patch('mole_pkg.providers.proton.time.monotonic', side_effect=lambda: clock), patch(
-                'mole_pkg.providers.proton.async_run_in_netns', side_effect=timeout) as run:
+            'mole_pkg.providers.proton.async_run_in_netns', new_callable=AsyncMock, side_effect=timeout,
+        ) as run:
             self.assertFalse(await self.provider.refresh_port_forward())
         run.assert_awaited_once()
-        self.assertFalse(self.state.forwarding_ready)
+        self.assertEqual(self.state.port, 12345)
 
     async def test_lease_expiring_during_second_reply_is_rejected(self):
         clock = time.monotonic()

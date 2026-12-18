@@ -13,19 +13,74 @@ import sys
 import time
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Mapping
+from typing import Any, Mapping, Optional
 
 from .discovery import HEX, canonical_candidate, public_ipv4
+from .utils import log
+from .validation_worker import OBSERVATION_REASONS, TRANSIENT_OBSERVATION_REASONS, validate_targets
 
 
 class AuthorizationDenied(ValueError):
     """A well-formed, identity-bound explicit policy denial."""
 
 
+VALIDATION_STAGES = frozenset(('identity', 'policy', 'round', 'validation', 'bootstrap',
+    'admission', 'observation', 'cleanup', 'transport', 'authorizer', 'evidence', 'grant', 'readback'))
+BOOTSTRAP_REASONS = frozenset(('dns_temporary_failure', 'dns_timeout'))
+BOOTSTRAP_ATTEMPT_SECONDS = 3
+BOOTSTRAP_RETRY_DELAY = .25
+
+
+class ValidationStageError(RuntimeError):
+    """Only fixed identifiers, never inner errors or helper output, are public."""
+    def __init__(self, stage, reason=None):
+        self.stage = stage if stage in VALIDATION_STAGES else 'validation'
+        reasons = {'observation': OBSERVATION_REASONS, 'bootstrap': BOOTSTRAP_REASONS}
+        self.reason = reason if isinstance(reason, str) and reason in reasons.get(self.stage, ()) else None
+        self.retryable = self.stage == 'observation' and self.reason in TRANSIENT_OBSERVATION_REASONS
+        super().__init__('validation failed at ' + self.stage)
+
+
+def parse_observation_reply(reply, returncode, attempt, round_):
+    if (not isinstance(reply, dict) or reply.get('nonce') != attempt.nonce or
+            reply.get('round_id') != round_.id):
+        raise ValidationStageError('observation')
+    if returncode != 0:
+        if (set(reply) == {'error', 'reason', 'nonce', 'round_id'} and
+                reply.get('error') == 'observation_unavailable' and
+                isinstance(reply.get('reason'), str) and reply['reason'] in OBSERVATION_REASONS):
+            raise ValidationStageError('observation', reply['reason'])
+        raise ValidationStageError('observation')
+    if set(reply) != {'exit_ip', 'nonce', 'round_id'}:
+        raise ValidationStageError('observation')
+    try:
+        return public_ipv4(reply['exit_ip'])
+    except (ValueError, TypeError):
+        raise ValidationStageError('observation', 'response_invalid') from None
+
+
+@contextlib.contextmanager
+def validation_stage(stage):
+    try:
+        yield
+    except asyncio.CancelledError as error:
+        # Preserve cancellation itself; wait_for retains it as the timeout cause.
+        if not hasattr(error, '_mole_validation_stage'):
+            error._mole_validation_stage = stage if stage in VALIDATION_STAGES else 'validation'
+        raise
+    except (AuthorizationDenied, ValidationStageError):
+        raise
+    except Exception:
+        raise ValidationStageError(stage) from None
+
+
 def configuration_digest(config):
     values = {key: config.get(key, '') for key in (
         'VPN_PROVIDER', 'PROTON_FAILOVER_SERVERS', 'PROTON_SERVER', 'PROTON_TIER',
         'PROTON_PREFER_P2P', 'PORT_FORWARD', 'NETNS_NAME', 'PROTON_RECOVERY_MODE')}
+    if config.get('PROTON_CONNECTION_MODE', 'api') == 'provisioned':
+        values.update(PROTON_CONNECTION_MODE='provisioned',
+                      PROTON_PROFILE_DIR=config.get('PROTON_PROFILE_DIR', ''))
     return hashlib.sha256(json.dumps(values, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
@@ -65,6 +120,24 @@ async def _drain(task):
     return task.result()
 
 
+async def _finish_cleanup(task):
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await _drain(task)
+        raise
+
+
+async def _reap_child(spawn, process):
+    if process is None:
+        process = await spawn
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    await process.wait()
+
+
 @contextlib.asynccontextmanager
 async def owned_child(command):
     spawn = asyncio.create_task(asyncio.create_subprocess_exec(
@@ -78,13 +151,7 @@ async def owned_child(command):
         process = await asyncio.shield(spawn)
         yield process
     finally:
-        if process is None:
-            process = await _drain(spawn)
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        await _drain(asyncio.create_task(process.wait()))
+        await _finish_cleanup(asyncio.create_task(_reap_child(spawn, process)))
 
 
 async def _json_line(process):
@@ -99,29 +166,50 @@ async def _json_line(process):
     return reply
 
 
+class ValidationHelperTimeout(RuntimeError):
+    """The subprocess deadline expired and its cleanup completed."""
+
+
 async def bounded_json_command(command, request, timeout):
     encoded = json.dumps(request, allow_nan=False).encode() + b'\n'
     if len(encoded) > 65536 or timeout <= 0:
         raise RuntimeError('validation helper unavailable')
 
-    async def execute():
-        async with owned_child(command) as process:
-            if process.stdin is None or process.stdout is None:
-                raise RuntimeError('helper pipes unavailable')
-            process.stdin.write(encoded)
-            await process.stdin.drain()
-            process.stdin.close()
-            result = await _json_line(process)
-            # A second byte/line is not part of the bounded JSON contract.
-            extra = await process.stdout.read(1)
-            if extra or await process.wait() != 0:
-                raise ValueError
-            return result
+    response_finished = False
 
+    async def execute():
+        nonlocal response_finished
+        async with owned_child(command) as process:
+            try:
+                if process.stdin is None or process.stdout is None:
+                    raise RuntimeError('helper pipes unavailable')
+                process.stdin.write(encoded)
+                await process.stdin.drain()
+                process.stdin.close()
+                result = await _json_line(process)
+                # A second byte/line is not part of the bounded JSON contract.
+                extra = await process.stdout.read(1)
+                if extra or await process.wait() != 0:
+                    raise ValueError
+                return result
+            finally:
+                response_finished = True
+
+    task = asyncio.create_task(execute())
     try:
-        return await asyncio.wait_for(execute(), timeout)
-    except (OSError, ValueError, TypeError, asyncio.TimeoutError):
+        done, _ = await asyncio.wait((task,), timeout=timeout)
+        if not done:
+            # A cleanup timeout must not turn a rejected reply into a retry.
+            if response_finished:
+                raise RuntimeError('validation helper unavailable')
+            raise ValidationHelperTimeout('validation helper unavailable')
+        return task.result()
+    except (OSError, ValueError, TypeError):
         raise RuntimeError('validation helper unavailable') from None
+    finally:
+        if not task.done():
+            task.cancel()
+        await _finish_cleanup(asyncio.gather(task, return_exceptions=True))
 
 
 class ExitValidator:
@@ -141,62 +229,122 @@ class ExitValidator:
             raise ValueError('invalid validator policy revision')
         return revision
 
+    async def describe_profiles(self, config_digest: str, deadline: float) -> str:
+        executable = trusted_executable(self.config.get('PROTON_EXIT_VALIDATOR', ''))
+        reply = await bounded_json_command([executable],
+            dict(operation='describe', config_digest=config_digest), deadline - time.monotonic())
+        revision, capabilities = reply.get('policy_revision'), reply.get('capabilities')
+        if (not isinstance(revision, str) or not HEX.fullmatch(revision) or
+                not isinstance(capabilities, list) or 'provisioned_profiles_v1' not in capabilities):
+            raise ValueError('validator does not support provisioned profiles')
+        return revision
+
     def _create_cgroup(self, attempt, round_):
         root = validate_cgroup_root(self.config.get('PROTON_VALIDATION_CGROUP_ROOT', ''))
         group = root / ('mole-probe-' + round_.id[:24])
         group.mkdir(mode=0o700)
         return group
 
+    async def _bootstrap_targets(self, deadline):
+        # A retry uses this round and can never outlive a grant already in effect.
+        grant_deadline = self.gate.deadline
+        cutoff = min(deadline, grant_deadline) if grant_deadline > 0 else deadline
+        reason = None
+        for index in range(2):
+            remaining = cutoff - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                reply = await bounded_json_command(
+                    [sys.executable, '-m', 'mole_pkg.validation_worker', 'resolve'], {},
+                    min(BOOTSTRAP_ATTEMPT_SECONDS, remaining))
+            except ValidationHelperTimeout:
+                reason = 'dns_timeout'
+            else:
+                if reply == {'error': 'dns_temporary_failure'}:
+                    reason = 'dns_temporary_failure'
+                else:
+                    if set(reply) != {'targets'}:
+                        raise ValidationStageError('bootstrap')
+                    targets = validate_targets(reply['targets'])
+                    if time.monotonic() >= cutoff:
+                        raise ValidationStageError('bootstrap')
+                    return targets
+            if index or cutoff - time.monotonic() <= BOOTSTRAP_RETRY_DELAY:
+                break
+            await asyncio.sleep(BOOTSTRAP_RETRY_DELAY)
+        raise ValidationStageError('bootstrap', reason)
+
     async def observe(self, attempt, round_, deadline):
-        if self._resolve_targets is None:
-            targets_reply = await bounded_json_command(
-                [sys.executable, '-m', 'mole_pkg.validation_worker', 'resolve'], {},
-                min(3, deadline - time.monotonic()))
-            targets = targets_reply.get('targets')
-        else:
-            targets = await self._resolve_targets(deadline)
-        from .validation_worker import validate_targets
-        targets = validate_targets(targets)
-        group = self._create_cgroup(attempt, round_)
+        with validation_stage('bootstrap'):
+            if self._resolve_targets is None:
+                targets = await self._bootstrap_targets(deadline)
+            else:
+                targets = validate_targets(await self._resolve_targets(deadline))
+        with validation_stage('admission'):
+            group = self._create_cgroup(attempt, round_)
+        cancellation = None
         try:
             command = self._observer_command or [sys.executable, '-m', 'mole_pkg.validation_worker']
-            async with owned_child(['ip', 'netns', 'exec', self.config.netns] + list(command)) as process:
-                ready = await asyncio.wait_for(_json_line(process), 2)
-                if ready != {'ready': True, 'pid': process.pid}:
-                    raise RuntimeError('observer barrier failed')
-                (group / 'cgroup.procs').write_text(str(process.pid))
-                expected = '0::/' + str(group.relative_to('/sys/fs/cgroup'))
-                if Path('/proc/{}/cgroup'.format(process.pid)).read_text().strip() != expected:
-                    raise RuntimeError('observer cgroup membership failed')
-                await self.gate.prepare_probe(attempt, round_, group, targets)
-                request = dict(targets=targets, nonce=attempt.nonce, round_id=round_.id)
-                if process.stdin is None:
-                    raise RuntimeError('observer input pipe unavailable')
-                process.stdin.write(json.dumps(request).encode() + b'\n')
-                await process.stdin.drain()
-                process.stdin.close()
-                reply = await asyncio.wait_for(_json_line(process), min(10, deadline - time.monotonic()))
-                if (await process.wait() != 0 or reply.get('nonce') != attempt.nonce or
-                        reply.get('round_id') != round_.id):
-                    raise RuntimeError('exit observation failed')
-                return public_ipv4(reply.get('exit_ip'))
+            with validation_stage('admission'):
+                async with owned_child(['ip', 'netns', 'exec', self.config.netns] + list(command)) as process:
+                    ready = await asyncio.wait_for(_json_line(process), 2)
+                    if ready != {'ready': True, 'pid': process.pid}:
+                        raise RuntimeError('observer barrier failed')
+                    (group / 'cgroup.procs').write_text(str(process.pid))
+                    expected = '0::/' + str(group.relative_to('/sys/fs/cgroup'))
+                    if Path('/proc/{}/cgroup'.format(process.pid)).read_text().strip() != expected:
+                        raise RuntimeError('observer cgroup membership failed')
+                    await self.gate.prepare_probe(attempt, round_, group, targets)
+                    with validation_stage('observation'):
+                        request = dict(targets=targets, nonce=attempt.nonce, round_id=round_.id)
+                        if process.stdin is None:
+                            raise RuntimeError('observer input pipe unavailable')
+                        process.stdin.write(json.dumps(request).encode() + b'\n')
+                        await process.stdin.drain()
+                        process.stdin.close()
+                        reply = await asyncio.wait_for(_json_line(process), min(10, deadline - time.monotonic()))
+                        return parse_observation_reply(reply, await process.wait(), attempt, round_)
+        except asyncio.CancelledError as error:
+            cancellation = error
+            raise
         finally:
             # Remove identity permissions before allowing inode/cgroup reuse.
-            await self.gate.remove_probe(attempt, round_)
-            group.rmdir()
+            try:
+                with validation_stage('cleanup'):
+                    await self.gate.remove_probe(attempt, round_)
+                    group.rmdir()
+            except (Exception, asyncio.CancelledError):
+                if cancellation is None:
+                    raise
+                log.warning('Validation cleanup failed during cancellation')
+                cancellation._mole_validation_stage = 'cleanup'
+                raise cancellation from None
 
     async def validate(self, attempt, round_, transport_probe, deadline):
+        stage = 'observation'
         async def execute():
+            nonlocal stage
             exit_ip = await self.observe(attempt, round_, deadline)
-            transport_deadline = await transport_probe(attempt)
-            executable = trusted_executable(self.config.get('PROTON_EXIT_VALIDATOR', ''))
-            response = await bounded_json_command([executable], dict(
-                operation='validate', attempt=attempt.to_dict(), round_id=round_.id,
-                exit_ip=exit_ip, policy_revision=attempt.policy_revision,
-                config_digest=configuration_digest(self.config)), deadline - time.monotonic())
-            return parse_evidence(response, round_, exit_ip, now_wall=time.time(), now_mono=time.monotonic(),
-                                  transport_deadline=transport_deadline)
-        return await asyncio.wait_for(execute(), deadline - time.monotonic())
+            stage = 'transport'
+            with validation_stage(stage):
+                transport_deadline = await transport_probe(attempt)
+            stage = 'authorizer'
+            with validation_stage(stage):
+                executable = trusted_executable(self.config.get('PROTON_EXIT_VALIDATOR', ''))
+                response = await bounded_json_command([executable], dict(
+                    operation='validate', attempt=attempt.to_dict(), round_id=round_.id,
+                    exit_ip=exit_ip, policy_revision=attempt.policy_revision,
+                    config_digest=configuration_digest(self.config)), deadline - time.monotonic())
+            stage = 'evidence'
+            with validation_stage(stage):
+                return parse_evidence(response, round_, exit_ip, now_wall=time.time(), now_mono=time.monotonic(),
+                                      transport_deadline=transport_deadline)
+        try:
+            return await asyncio.wait_for(execute(), deadline - time.monotonic())
+        except asyncio.TimeoutError as error:
+            interrupted = getattr(error.__cause__, '_mole_validation_stage', stage)
+            raise ValidationStageError(interrupted) from None
 
 
 def _finite(value: Any, minimum=0) -> float:
@@ -213,6 +361,7 @@ class Attempt:
     candidate: Mapping[str, Any]
     policy_revision: str
     deadline: float
+    credential_deadline: Optional[float] = None
 
     def __post_init__(self):
         if (not isinstance(self.process_identity, str) or not 1 <= len(self.process_identity) <= 256 or
@@ -225,12 +374,23 @@ class Attempt:
         _finite(self.deadline)
         if not isinstance(self.candidate, Mapping):
             raise ValueError('invalid candidate mapping')
-        object.__setattr__(self, 'candidate', MappingProxyType(canonical_candidate(dict(self.candidate))))
+        if self.candidate.get('source') == 'provisioned':
+            from .profiles import canonical_profile_candidate
+            _finite(self.credential_deadline, 1)
+            candidate = canonical_profile_candidate(dict(self.candidate))
+        else:
+            if self.credential_deadline is not None:
+                raise ValueError('unexpected credential deadline')
+            candidate = canonical_candidate(dict(self.candidate))
+        object.__setattr__(self, 'candidate', MappingProxyType(candidate))
 
     def to_dict(self):
-        return dict(process_identity=self.process_identity, generation=self.generation,
+        value = dict(process_identity=self.process_identity, generation=self.generation,
                     nonce=self.nonce, candidate=dict(self.candidate),
                     policy_revision=self.policy_revision, deadline=self.deadline)
+        if self.credential_deadline is not None:
+            value['credential_deadline'] = self.credential_deadline
+        return value
 
 
 @dataclass(frozen=True)
@@ -243,7 +403,8 @@ class ValidationRound:
     def __post_init__(self):
         if (not isinstance(self.id, str) or not HEX.fullmatch(self.id) or
                 not isinstance(self.attempt, Attempt) or type(self.fence_max_ttl) is not int or
-                self.fence_max_ttl != 90):
+                not 1 <= self.fence_max_ttl <= 90 or
+                (self.attempt.credential_deadline is None and self.fence_max_ttl != 90)):
             raise ValueError('invalid validation round')
         _finite(self.acknowledged_mono)
 

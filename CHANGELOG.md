@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-16
+
+### Added
+- Opt-in provisioned Proton WireGuard, with private import, expiry tracking,
+  local profile failover, and no Proton account API dependency at runtime.
+- Profile activation verifies required DNS, NAT-PMP, client and hook checks
+  while ordinary workload traffic is blocked. Promotion reuses the existing
+  expiring firewall grant and follows durable selection. Rollback takes the
+  same restricted path or stays closed.
+
+### Fixed
+- Require trusted clock synchronization before the first or post-reboot
+  profile credential anchor. Do not let an unavailable implicit preference
+  override eligible alternatives in the configured allowlist.
+- Check provisioned namespace resolver prerequisites before activation and
+  use a bounded retry for transient validation DNS failures.
+
 ## [0.7.0] - 2026-12-16
 
 ### Added

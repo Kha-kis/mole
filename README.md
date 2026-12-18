@@ -54,13 +54,14 @@ MOLE runs your VPN connection in an isolated network namespace, automatically ha
 - Root access (for network namespace management)
 
 ### For ProtonVPN
-- `proton-client` Python package (`pip3 install proton-client`)
 - `natpmpc` for port forwarding (`apt install natpmpc`)
+- `proton-client` only in legacy account-API mode. Provisioned mode requires
+  nftables, cgroup v2 and an independent exit validator instead.
 
 ## Installation
 
 ```bash
-git clone https://github.com/yourusername/mole.git
+git clone https://github.com/Kha-kis/mole.git
 cd mole
 sudo ./install.sh
 ```
@@ -70,8 +71,10 @@ The installer will:
 - Install the `mole` command to `/usr/local/bin/`
 - Install the systemd service
 - Run interactive setup wizard
-- Auto-detect best server/region
-- Start the VPN service
+
+PIA and legacy account-API setup can select a server and start the service.
+Provisioned setup leaves the service stopped for you to configure its validator,
+namespace DNS and profiles.
 
 ## Upgrading
 
@@ -316,7 +319,7 @@ current verified tunnel evidence, not merely an existing interface. Saved ports
 are historical unless `forwarding_ready` is true. Runtime evidence is bound to
 the current process/boot and expires. Prometheus exposes separate readiness gauges.
 
-The default Proton client identity is 4.19.1. `PROTON_CLIENT_VERSION` accepts an
+The default legacy Proton client identity is 6.2.0. `PROTON_CLIENT_VERSION` accepts an
 explicit numeric major.minor.patch override, applied equally to new and loaded
 sessions. A structured compatibility rejection stops password-login fallback.
 Do not guess versions or disable TLS verification to work around rejection.
@@ -360,7 +363,97 @@ PROTON_NETSHIELD=2  # Block malware + ads + trackers
 ```
 
 #### Certificate Persistence
-ProtonVPN certificates are valid for 1 year and are automatically reused across restarts. The certificate is stored in `/var/lib/mole/proton_certificate.json`.
+In legacy account-API mode, Mole reuses a saved certificate while its recorded
+provider expiry remains valid. Do not infer a fixed lifetime from a key or file
+age. The legacy record is `/var/lib/mole/proton_certificate.json`; account API
+availability may still affect reconnection. Provisioned mode instead uses the
+explicit import/expiry workflow below and never renews credentials silently.
+
+### Provisioned Proton Profiles (Recommended)
+
+Use `PROTON_CONNECTION_MODE=provisioned` for new Proton setups. Existing configs
+with no mode retain account-API behavior and receive a migration warning; PIA
+behavior is unchanged. This is one provider path inside the same daemon, not
+a second VPN or qBittorrent service.
+
+The retained API adapter defaults to core identity 6.2.0; an explicit
+`PROTON_CLIENT_VERSION` override still wins. This compatibility setting is not
+a dependency of profile mode.
+
+Routine startup/recovery uses only approved imported profiles. It does not need
+the optional Proton SDK, account credentials, an app-version identity, catalogue
+access or certificate registration. Account-assisted renewal is not implemented:
+obtain replacement credentials from the provider and import them deliberately.
+
+Prerequisites include nftables/cgroup-v2 enforcement, a trusted exit validator
+advertising `provisioned_profiles_v1`, an explicitly delegated probe cgroup, and
+private profile metadata. V1 supports one IPv4 peer per profile, an IPv4 /32
+address, IPv4 default routing and a literal endpoint on UDP 51820. It rejects
+unsupported fields/hooks instead of executing them; provider DNS/MTU metadata
+cannot override Mole policy. See the [profile contract](specs/002-proton-provisioned-wireguard/contracts/profiles.md)
+and [data model](specs/002-proton-provisioned-wireguard/data-model.md).
+
+For the default systemd unit, you can delegate probes with a service drop-in:
+
+```ini
+[Service]
+Delegate=yes
+ExecStartPre=/usr/bin/mkdir -p -m 0700 /sys/fs/cgroup/system.slice/mole.service/probes
+```
+
+Set `PROTON_VALIDATION_CGROUP_ROOT` to that exact directory and configure your
+own root-owned validator. The probe directory must be an immediate child of the
+dedicated Mole service cgroup. Run qBittorrent and other workloads in separate
+units; they must not inherit the Mole service cgroup or its control permissions.
+
+Create a private `/etc/netns/<NETNS_NAME>/resolv.conf` on the host with one to
+three IPv4 `nameserver` entries reachable through the tunnel. For example, use
+`nameserver 10.2.0.1` for Proton's tunnel resolver, or `nameserver 127.0.0.1`
+with Mole's local DoT listener. A local DoT service needs literal IPv4 upstream
+addresses for activation; TLS still verifies the configured server name.
+When using the local listener, stage nonempty cached lists for each enabled
+filter under `STATE_DIR/blocklists/` before activation. The trial does not
+download lists or silently turn configured filtering off. Use
+port 53 for clients that read standard `resolv.conf` without a port override.
+Missing or unusable resolver configuration prevents queuing or running the
+trial. Neither the validator's policy nor profiles belong in a release archive.
+
+```text
+mole profiles import --manifest /private/import/manifest.json
+mole profiles inspect --bundle REVISION --json
+mole profiles activate --bundle REVISION
+```
+
+On initial setup, queue activation, reload systemd, then start `mole.service` to
+process the request. Import only stages private files. Activate queues a
+bounded trial; it does not mean the profile passed. The trial permits only
+isolated validation and configured DNS and NAT-PMP checks through the tunnel.
+Workload traffic, including forwarded packets and the local DNS and proxy relays
+from other workloads, stays blocked while Mole checks transport, authorization,
+DNS, any required mapping and client sync, and any configured hook. Hooks must
+work without ordinary tunnel traffic during the trial. After all required
+checks pass and the new selection is persisted, Mole opens the workload gate
+without extending the trial's firewall grant.
+
+Use inspect/status to check the result. A failed or interrupted activation
+revalidates the prior profile under the same restriction or stays blocked.
+After a failed rollback, fix the cause and explicitly queue activation again.
+Expired
+credentials never qualify workload access, even if the encrypted interface
+remains present. Warnings occur at 30/14/7/1 days; unknown expiry is rejected.
+Monotonic credential bounds persist across process restarts. After a host reboot,
+import and runtime require a positive local UTC synchronization check before reanchoring;
+otherwise it stays blocked. V1 does not accept editing an existing credential's
+expiry in either direction: import a new provider-issued credential for a changed
+lifetime. `mole status --config PATH` shows profile and activation state even if
+the namespace or HTTP API is unavailable.
+
+New `mole init` recommends profile mode when Proton is selected and leaves
+services stopped until profiles and prerequisites are ready. Fresh installs do
+not install the account SDK unless `install.sh --legacy-proton-api` is explicit.
+`install.sh --upgrade` still skips dependencies and init, preserves configuration
+and leaves restart to the operator. Never rerun init to silently migrate a live
+config; preserve a private rollback copy and follow the validation guide.
 
 #### Port Change Notifications
 When using NAT-PMP port forwarding, MOLE warns you if your port changes:
@@ -875,13 +968,14 @@ PIA has stricter rate limits. MOLE will retry with longer delays (30s, 60s, 120s
 2. Validate config: `mole validate`
 3. Try a different server/region
 
-## Validated Proton Recovery (Unreleased)
+## Validated Proton Recovery
 
 The opt-in `PROTON_RECOVERY_MODE=validated` extends approved-list failover with
 all eligible physical endpoints, scoped discovery caching, and an expiring
 namespace traffic gate. The default remains `legacy`; PIA behavior is unchanged.
-This branch is not a production release. Provider and deployment acceptance are
-separate from synthetic tests.
+Validate the provider profile, firewall behavior and dependent applications in
+your own deployment before switching modes. Passing synthetic tests does not
+establish live reachability or port-forwarding entitlement.
 
 Validated mode requires Linux nftables with socket cgroup-v2 matching, `nsenter`,
 WireGuard, a privately delegated cgroup-v2 directory, and a root-owned external

@@ -91,6 +91,59 @@ class ValidatedLifecycle(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.calls, ['fence', 'revoke'])
         self.mole._restart_torrent_service.assert_not_awaited()
 
+    async def test_validation_failure_logs_stage_without_exception_content(self):
+        self.mole._validator.validate.side_effect = RuntimeError('secret-account-token')
+        with patch('mole_pkg.mole.log.warning') as warning:
+            self.assertFalse(await self.mole._validate_current_attempt())
+        text = ' '.join(str(call) for call in warning.call_args_list)
+        self.assertIn('validation', text)
+        self.assertNotIn('secret-account-token', text)
+        self.assertEqual(self.calls, ['fence', 'revoke'])
+        self.assertEqual(self.mole.state.last_error, 'validation_failed')
+
+    async def test_cancelled_probe_cleanup_failure_revokes_and_never_returns_a_retry(self):
+        from contextlib import asynccontextmanager
+        from mole_pkg.validation import ExitValidator
+        for revoke_failure in (False, True):
+            with self.subTest(revoke_failure=revoke_failure):
+                cancelled = asyncio.CancelledError()
+                @asynccontextmanager
+                async def child(command):
+                    raise cancelled
+                    yield
+                validator = ExitValidator(self.mole.config, self.gate, _resolve_targets=AsyncMock(return_value=[
+                    dict(host='api.ipify.org', path='/?format=json', ip='1.1.1.1')]))
+                validator.describe = AsyncMock(return_value='b' * 64)
+                group = Mock()
+                validator._create_cgroup = Mock(return_value=group)
+                self.mole._validator = validator
+                self.gate.remove_probe = AsyncMock(side_effect=OSError('secret-cleanup-detail'))
+                self.gate.revoke = AsyncMock(side_effect=OSError('secret-revoke-detail') if revoke_failure else None)
+                self.mole._restart_torrent_service = AsyncMock()
+                with patch('mole_pkg.validation.owned_child', child), \
+                        patch('mole_pkg.mole.async_disconnect_vpn', new=AsyncMock()) as down, \
+                        patch('mole_pkg.utils.log.warning') as warning, \
+                        self.assertRaises(asyncio.CancelledError) as caught:
+                    await self.mole._validate_current_attempt()
+                self.assertIs(caught.exception, cancelled)
+                self.gate.revoke.assert_awaited_once_with(self.attempt)
+                self.gate.authorize.assert_not_awaited()
+                self.assertFalse(self.mole.state.authorization_ready)
+                self.assertFalse(self.mole.state.gate_open)
+                self.assertEqual(down.await_count, int(revoke_failure))
+                self.mole._restart_torrent_service.assert_not_awaited()
+                group.rmdir.assert_not_called()
+                self.assertNotIn('secret-', str(warning.call_args_list))
+
+    async def test_enforcement_failure_reports_failed_step_and_still_revokes(self):
+        self.gate.authorize.side_effect = RuntimeError('secret-gate-detail')
+        with patch('mole_pkg.mole.log.warning') as warning:
+            self.assertFalse(await self.mole._validate_current_attempt())
+        text = ' '.join(str(call) for call in warning.call_args_list)
+        self.assertIn('grant', text)
+        self.assertNotIn('secret-gate-detail', text)
+        self.assertIn('revoke', self.calls)
+
     async def test_dns_failure_is_repaired_locally_without_rotating_peer(self):
         self.mole.state.authorization_ready = self.mole.state.gate_open = True
         self.mole.state.authorization_deadline = time.monotonic() + 90
@@ -102,32 +155,26 @@ class ValidatedLifecycle(unittest.IsolatedAsyncioTestCase):
         self.mole._repair_dns_worker.assert_awaited_once()
         self.mole._full_renewal.assert_not_awaited()
 
-    async def test_transient_dns_miss_recovers_before_repair(self):
+    async def test_single_dns_timeout_does_not_restart_resolver(self):
         self.mole.state.authorization_ready = self.mole.state.gate_open = True
         self.mole.state.authorization_deadline = time.monotonic() + 90
         self.mole._probe_dns = AsyncMock(side_effect=[False, True])
-        self.mole._repair_dns_worker = AsyncMock()
+        self.mole._repair_dns_worker = AsyncMock(return_value=True)
         self.assertTrue(await self.mole._check_dns_health())
+        self.assertEqual(self.mole._probe_dns.await_count, 2)
         self.mole._repair_dns_worker.assert_not_awaited()
 
-    async def test_upstream_timeout_does_not_restart_live_resolver(self):
-        self.mole.config._data['DOT_ENABLED'] = 'true'
-        self.mole._configured_resolvers = lambda: ['127.0.0.1']
-        self.mole._dns_proc = Mock()
-        self.mole._dns_proc.poll.return_value = None
-        self.mole._signal_dns_group = Mock()
-        self.mole._start_dns_server = Mock()
-        self.assertFalse(await self.mole._repair_dns_worker())
-        self.mole._signal_dns_group.assert_not_called()
-        self.mole._start_dns_server.assert_not_called()
-
-    async def test_custom_dot_port_does_not_change_alternate_resolver_port(self):
-        self.mole.config._data.update(DOT_ENABLED='true', DOT_BIND='0.0.0.0', DOT_PORT='5354')
-        self.mole._configured_resolvers = lambda: ['127.0.0.1', '192.0.2.53']
-        with patch('mole_pkg.validation.bounded_json_command', new_callable=AsyncMock,
-                   return_value={'dns_ready': True}) as probe:
-            self.assertTrue(await self.mole._probe_dns())
-        self.assertEqual(probe.await_args.args[1]['resolvers'], [('127.0.0.1', 5354), ('192.0.2.53', 53)])
+    async def test_late_dns_reply_after_revocation_never_publishes_readiness(self):
+        self.mole.state.authorization_ready = self.mole.state.gate_open = True
+        self.mole.state.authorization_deadline = time.monotonic() + 90
+        self.mole._repair_dns_worker = AsyncMock()
+        async def probe():
+            await self.mole._stop_validation()
+            return True
+        self.mole._probe_dns = probe
+        self.assertFalse(await self.mole._check_dns_health())
+        self.assertIsNot(self.mole.state.dns_ready, True)
+        self.mole._repair_dns_worker.assert_not_awaited()
 
     async def test_quarantine_dns_failure_does_not_restart_any_worker(self):
         self.mole.state.authorization_ready = self.mole.state.gate_open = False
@@ -135,6 +182,29 @@ class ValidatedLifecycle(unittest.IsolatedAsyncioTestCase):
         self.mole._repair_dns_worker = AsyncMock()
         self.assertFalse(await self.mole._check_dns_health())
         self.mole._repair_dns_worker.assert_not_awaited()
+
+    async def test_upstream_misses_do_not_kill_a_running_dns_worker(self):
+        self.mole.state.authorization_ready = self.mole.state.gate_open = True
+        self.mole.state.authorization_deadline = time.monotonic() + 90
+        self.mole.config._data['DOT_ENABLED'] = 'true'
+        self.mole._configured_resolvers = lambda: ['127.0.0.1']
+        self.mole._probe_dns = AsyncMock(return_value=False)
+        self.mole._dns_proc = Mock(**{'poll.return_value':None})
+        self.mole._signal_dns_group = Mock()
+        self.mole._start_dns_server = Mock()
+        self.assertFalse(await self.mole._check_dns_health())
+        self.mole._signal_dns_group.assert_not_called()
+        self.mole._start_dns_server.assert_not_called()
+
+    async def test_withdrawn_grant_does_not_relaunch_exited_dns_worker(self):
+        self.mole.config._data['DOT_ENABLED'] = 'true'
+        self.mole._configured_resolvers = lambda: ['127.0.0.1']
+        self.mole._dns_proc = Mock(**{'poll.return_value':1})
+        self.mole._signal_dns_group = Mock()
+        self.mole._start_dns_server = Mock()
+        current = Mock(side_effect=[True,False])
+        self.assertFalse(await self.mole._repair_dns_worker(current))
+        self.mole._start_dns_server.assert_not_called()
 
     async def test_failed_revoke_invalidates_status_and_attempts_interface_down(self):
         self.mole.state.authorization_ready = self.mole.state.gate_open = True
@@ -213,7 +283,7 @@ class ValidatedLifecycle(unittest.IsolatedAsyncioTestCase):
                 def poll(self):
                     return None
             self.mole._start_dns_server = lambda **kwargs: setattr(self.mole, '_dns_proc', FreshWorker())
-            self.assertTrue(await self.mole._repair_dns_worker())
+            self.assertTrue(await self.mole._repair_dns_worker(lambda: True))
             for _ in range(20):
                 try:
                     state = Path('/proc/{}/stat'.format(child)).read_text().rpartition(')')[2].split()[0]

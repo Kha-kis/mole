@@ -16,6 +16,7 @@ from .constants import (
     DEFAULT_CONFIG_DIR,
     DEFAULT_STATE_DIR,
     DEFAULT_WG_CONF,
+    DEFAULT_PROTON_CLIENT_VERSION,
 )
 
 
@@ -72,8 +73,23 @@ class Config:
         return self.get('VPN_PROVIDER', 'pia')
 
     @property
+    def proton_connection_mode(self) -> str:
+        value = self.get('PROTON_CONNECTION_MODE', 'api')
+        if value not in ('api', 'provisioned'):
+            raise ValueError('PROTON_CONNECTION_MODE must be api or provisioned')
+        return value
+
+    @property
+    def proton_profile_dir(self) -> str:
+        value = self.get('PROTON_PROFILE_DIR', str(Path(self.state_dir) / 'profiles'))
+        if (not isinstance(value, str) or not Path(value).is_absolute() or
+                '..' in Path(value).parts or any(ord(c) < 33 or ord(c) == 127 for c in value)):
+            raise ValueError('PROTON_PROFILE_DIR must be an absolute trusted directory')
+        return value
+
+    @property
     def proton_client_version(self) -> str:
-        return validate_proton_client_version(self.get('PROTON_CLIENT_VERSION', '4.19.1'))
+        return validate_proton_client_version(self.get('PROTON_CLIENT_VERSION', DEFAULT_PROTON_CLIENT_VERSION))
 
     @property
     def proton_recovery_mode(self) -> str:
@@ -102,9 +118,12 @@ class Config:
     def validate_proton_recovery(self):
         self.proton_discovery_max_age
         self.proton_recovery_cycle_timeout
-        if self.proton_recovery_mode == 'legacy':
+        profile = self.vpn_provider.lower() in ('proton', 'protonvpn') and self.proton_connection_mode == 'provisioned'
+        if profile:
+            self.proton_profile_dir
+        if not profile and self.proton_recovery_mode == 'legacy':
             return
-        if self.vpn_provider.lower() not in ('proton', 'protonvpn') or not self.proton_failover_enabled:
+        if self.vpn_provider.lower() not in ('proton', 'protonvpn') or (not profile and not self.proton_failover_enabled):
             raise ValueError('Validated recovery requires Proton and explicit approved-list failover')
         self.validate_proton_failover()
         for key in ('PROTON_EXIT_VALIDATOR', 'PROTON_VALIDATION_CGROUP_ROOT'):
@@ -671,8 +690,23 @@ def validate_config(config_path: str = DEFAULT_CONFIG_FILE) -> Tuple[bool, List[
         if not ca_cert.exists():
             errors.append(f"PIA CA certificate not found: {ca_cert}")
 
-    # Required fields for ProtonVPN
-    if config.vpn_provider.lower() in ('proton', 'protonvpn'):
+    # Profile mode never validates account credentials or imports the optional SDK.
+    proton_profile_mode = (config.vpn_provider.lower() in ('proton', 'protonvpn') and
+                           config.get('PROTON_CONNECTION_MODE', 'api') == 'provisioned')
+    if proton_profile_mode:
+        try:
+            from .profiles import ProfileStore
+            ProfileStore(Path(config.proton_profile_dir), os.geteuid())
+        except (ValueError, OSError):
+            errors.append('Provisioned profile store is missing or not private/trusted')
+        if config.port_forward:
+            result = subprocess.run(['which', 'natpmpc'], capture_output=True, text=True, timeout=10)
+            if result.returncode != 0:
+                errors.append('natpmpc not installed (required for port forwarding)')
+
+    # Existing API-backed configurations retain their original requirements.
+    if config.vpn_provider.lower() in ('proton', 'protonvpn') and not proton_profile_mode:
+        warnings.append('Proton account API mode is retained for compatibility; migrate to provisioned profiles')
         try:
             config.proton_client_version
             config.validate_proton_failover()
