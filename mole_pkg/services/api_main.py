@@ -1021,12 +1021,19 @@ Examples:
                         help="Port to listen on (default: 8080)")
     parser.add_argument("--api-key", default="",
                         help="API key for authentication (optional)")
+    parser.add_argument("--require-api-key", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--state-dir", default="/var/lib/mole",
                         help="State directory for reading VPN state")
     parser.add_argument("--config", default="/etc/mole/config",
                         help="Config file path")
 
     args = parser.parse_args()
+
+    if args.require_api_key:
+        args.api_key = os.environ.pop("MOLE_HTTP_API_KEY", "")
+        if not args.api_key:
+            log.error("Supervised HTTP API auth material is unavailable")
+            return 1
 
     if not args.api_key:
         log.warning("No API key set - API is accessible without authentication!")

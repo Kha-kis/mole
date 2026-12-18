@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-16
+
 ### Added
 - Opt-in validated Proton recovery with all-physical approved discovery, scoped
   offline fallback and durable credential-rejection barriers.
@@ -17,6 +19,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Validated-mode DNS-only repair uses required cached filtering before binding
   and does not restart the torrent client. Legacy remains the default.
+
+### Fixed
+- Retry a timed-out pair of NAT-PMP requests only within the existing lease,
+  without accepting a different port on that retry.
+- Retry a DNS health probe before repairing an exited resolver, without
+  restarting a live resolver on upstream timeouts.
+- Probe alternate DNS resolvers on their own port when the local listener uses
+  a nonstandard port.
+- Use the configured WireGuard file when reconnecting.
+- Pass the supervised HTTP API key outside the worker's command-line arguments.
 
 ## [0.6.0] - 2026-11-23
 

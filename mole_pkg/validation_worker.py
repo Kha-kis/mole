@@ -105,19 +105,22 @@ def observe(targets):
 
 
 def probe_dns(request):
-    servers = request.get('servers')
-    port = request.get('port', 53)
-    if not isinstance(servers, list) or not 1 <= len(servers) <= 3 or type(port) is not int or not 1 <= port <= 65535:
-        raise ValueError('invalid resolver probe')
     import ipaddress
-    for server in servers:
-        address = ipaddress.IPv4Address(server)
+    resolvers = request.get('resolvers')
+    if not isinstance(resolvers, list) or not 1 <= len(resolvers) <= 3:
+        raise ValueError('invalid resolver probe')
+    addresses = []
+    for server, port in resolvers:
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise ValueError('invalid resolver probe port')
+        addresses.append((str(ipaddress.IPv4Address(server)), port))
+    for address, port in addresses:
         identifier = os.urandom(2)
         query = identifier + struct.pack('!HHHHH', 0x0100, 1, 0, 0, 0) + b'\x07example\x03com\0\0\x01\0\x01'
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as connection:
             connection.settimeout(.7)
             try:
-                connection.connect((str(address), port))
+                connection.connect((address, port))
                 connection.send(query)
                 response = connection.recv(4096)
                 if (len(response) >= 12 and response[:2] == identifier and

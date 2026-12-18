@@ -29,7 +29,8 @@ class IndependentLeaseRenewal(unittest.IsolatedAsyncioTestCase):
         async def command(cmd, netns, timeout):
             self.assertEqual(cmd[:2], ['natpmpc', '-a'])
             self.assertEqual(netns, self.config.netns)
-            self.assertEqual(timeout, 10)
+            self.assertGreater(timeout, 0)
+            self.assertLessEqual(timeout, 4)
             protocol = cmd[4].upper()
             replies.append(protocol)
             return subprocess.CompletedProcess(

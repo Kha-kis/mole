@@ -94,13 +94,40 @@ class ValidatedLifecycle(unittest.IsolatedAsyncioTestCase):
     async def test_dns_failure_is_repaired_locally_without_rotating_peer(self):
         self.mole.state.authorization_ready = self.mole.state.gate_open = True
         self.mole.state.authorization_deadline = time.monotonic() + 90
-        self.mole._probe_dns = AsyncMock(side_effect=[False, True])
+        self.mole._probe_dns = AsyncMock(side_effect=[False, False])
         self.mole._repair_dns_worker = AsyncMock(return_value=True)
         self.mole._full_renewal = AsyncMock()
         self.assertTrue(await self.mole._check_dns_health())
         self.assertTrue(self.mole.state.dns_ready)
         self.mole._repair_dns_worker.assert_awaited_once()
         self.mole._full_renewal.assert_not_awaited()
+
+    async def test_transient_dns_miss_recovers_before_repair(self):
+        self.mole.state.authorization_ready = self.mole.state.gate_open = True
+        self.mole.state.authorization_deadline = time.monotonic() + 90
+        self.mole._probe_dns = AsyncMock(side_effect=[False, True])
+        self.mole._repair_dns_worker = AsyncMock()
+        self.assertTrue(await self.mole._check_dns_health())
+        self.mole._repair_dns_worker.assert_not_awaited()
+
+    async def test_upstream_timeout_does_not_restart_live_resolver(self):
+        self.mole.config._data['DOT_ENABLED'] = 'true'
+        self.mole._configured_resolvers = lambda: ['127.0.0.1']
+        self.mole._dns_proc = Mock()
+        self.mole._dns_proc.poll.return_value = None
+        self.mole._signal_dns_group = Mock()
+        self.mole._start_dns_server = Mock()
+        self.assertFalse(await self.mole._repair_dns_worker())
+        self.mole._signal_dns_group.assert_not_called()
+        self.mole._start_dns_server.assert_not_called()
+
+    async def test_custom_dot_port_does_not_change_alternate_resolver_port(self):
+        self.mole.config._data.update(DOT_ENABLED='true', DOT_BIND='0.0.0.0', DOT_PORT='5354')
+        self.mole._configured_resolvers = lambda: ['127.0.0.1', '192.0.2.53']
+        with patch('mole_pkg.validation.bounded_json_command', new_callable=AsyncMock,
+                   return_value={'dns_ready': True}) as probe:
+            self.assertTrue(await self.mole._probe_dns())
+        self.assertEqual(probe.await_args.args[1]['resolvers'], [('127.0.0.1', 5354), ('192.0.2.53', 53)])
 
     async def test_quarantine_dns_failure_does_not_restart_any_worker(self):
         self.mole.state.authorization_ready = self.mole.state.gate_open = False

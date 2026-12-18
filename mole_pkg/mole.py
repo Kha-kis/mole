@@ -363,11 +363,12 @@ class Mole:
         try:
             servers = self._configured_resolvers()
             local = str(ipaddress.IPv4Address(self.config.dot_bind))
-            port = self.config.dot_port if self.config.dot_enabled and (
-                local in servers or local == '0.0.0.0' and '127.0.0.1' in servers) else 53
+            resolvers = [(server, self.config.dot_port if self.config.dot_enabled and
+                          (server == local or (local == '0.0.0.0' and server == '127.0.0.1'))
+                          else 53) for server in servers]
             result = await bounded_json_command(['ip', 'netns', 'exec', self.config.netns,
                 sys.executable, '-m', 'mole_pkg.validation_worker', 'dns'],
-                dict(servers=servers, port=port), 3)
+                dict(resolvers=resolvers), 3)
             return result.get('dns_ready') is True
         except (OSError, ValueError, RuntimeError):
             return False
@@ -382,19 +383,16 @@ class Mole:
                 return False
         except (OSError, ValueError):
             return False
+        previous = getattr(self, '_dns_proc', None)
+        # A failed lookup is not sufficient evidence to restart a live worker.
+        if previous is not None and previous.poll() is None:
+            return False
         self._dns_repair_after = time.monotonic() + 300
 
         async def repair():
-            proc = getattr(self, '_dns_proc', None)
-            if proc is not None:
-                self._signal_dns_group(proc, signal.SIGTERM)
-                until = time.monotonic() + 2
-                while proc.poll() is None and time.monotonic() < until:
-                    await asyncio.sleep(.05)
-                # Kill descendants even if the main process exited gracefully.
-                self._signal_dns_group(proc, signal.SIGKILL)
-                while proc.poll() is None:
-                    await asyncio.sleep(.05)
+            if previous is not None:
+                # Blocklist downloads can outlive the exited resolver.
+                self._signal_dns_group(previous, signal.SIGKILL)
             self._start_dns_server(repair_cached=True)
             proc = self._dns_proc
             if proc is None:
@@ -436,14 +434,23 @@ class Mole:
             pass
 
     async def _check_dns_health(self):
-        if (not getattr(self.state, 'authorization_ready', False) or
-                not getattr(self.state, 'gate_open', False) or
-                time.monotonic() >= getattr(self.state, 'authorization_deadline', 0)):
+        generation = self.state.generation
+
+        def current():
+            return (generation == self.state.generation and not self.shutdown_event.is_set()
+                    and self.state.authorization_ready and self.state.gate_open
+                    and time.monotonic() < self.state.authorization_deadline)
+
+        if not current():
             self.state.dns_ready = None
             return False
         ready = await self._probe_dns()
-        if not ready and await self._repair_dns_worker():
+        if not ready and current():
             ready = await self._probe_dns()
+        if not ready and current():
+            ready = await self._repair_dns_worker()
+        if not current():
+            return False
         self.state.dns_ready = bool(ready)
         self.state.dns_deadline = time.monotonic() + 65 if ready else 0
         if not ready:
@@ -538,14 +545,17 @@ class Mole:
             "--config", self.config_path,
         ]
 
+        env = self._get_subprocess_env()
+        env.pop("MOLE_HTTP_API_KEY", None)
         if self.config.http_api_key:
-            cmd.extend(["--api-key", self.config.http_api_key])
+            cmd.append("--require-api-key")
+            env["MOLE_HTTP_API_KEY"] = self.config.http_api_key
 
         self._api_proc = subprocess.Popen(
             cmd,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            env=self._get_subprocess_env(),
+            env=env,
         )
         log.info(f"API server started on {bind_addr}:{self.config.http_api_port} (PID: {self._api_proc.pid})")
 
@@ -916,7 +926,7 @@ class Mole:
         # Bring down existing connection
         self._installed_peer_key = self._installed_generation = None
         try:
-            await async_run_in_netns(["wg-quick", "down", "mole"], netns, timeout=30)
+            await async_run_in_netns(["wg-quick", "down", self.config.wg_conf], netns, timeout=30)
 
             # Allow traffic to VPN server IP through the kill switch.
             await async_allow_vpn_server_ip(self.config, self.state.server_ip, old_server_ip)

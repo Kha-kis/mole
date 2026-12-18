@@ -489,7 +489,7 @@ def connect_vpn(config: "Config", server_ip: str, server_vip: str, old_server_ip
     netns = config.netns
 
     # Bring down existing connection
-    run_in_netns(["wg-quick", "down", "mole"], netns, check=False)
+    run_in_netns(["wg-quick", "down", config.wg_conf], netns, check=False)
 
     # Allow traffic to VPN server IP through the kill switch
     allow_vpn_server_ip(config, server_ip, old_server_ip)

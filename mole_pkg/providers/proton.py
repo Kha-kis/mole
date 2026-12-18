@@ -1075,11 +1075,11 @@ class ProtonProvider(VPNProvider):
 
         return await self._renew_port_mappings()
 
-    async def _request_port_mapping(self, protocol: str):
+    async def _request_port_mapping(self, protocol: str, timeout: float):
         started = time.monotonic()
         result = await async_run_in_netns([
             "natpmpc", "-a", "1", "0", protocol, "60", "-g", self._natpmp_gateway
-        ], self.config.netns, timeout=10)
+        ], self.config.netns, timeout=timeout)
         if result.returncode != 0:
             log.warning(f"NAT-PMP {protocol.upper()} request failed")
             return None
@@ -1120,16 +1120,48 @@ class ProtonProvider(VPNProvider):
             return await self._renew_locked(generation)
 
     async def _renew_locked(self, generation: int) -> bool:
+        old_port, old_deadline = self.state.port, self.state.port_deadline
+        held = bool(old_port and old_deadline > time.monotonic())
+        scoped_gate = self.state.gate_open is not None
+
+        async def pair():
+            replies = []
+            for protocol in ('udp', 'tcp'):
+                now = time.monotonic()
+                timeout = min(4, old_deadline - now - 1) if held else 10
+                if scoped_gate:
+                    if self.state.gate_open is not True:
+                        return None
+                    timeout = min(timeout, self.state.authorization_deadline - now)
+                if timeout <= 0 or generation != self.state.generation:
+                    return None
+                reply = await self._request_port_mapping(protocol, timeout)
+                if reply is None:
+                    return None
+                replies.append(reply)
+            return replies
+
         try:
-            udp = await self._request_port_mapping("udp")
-            if udp is None:
-                return False
-            tcp = await self._request_port_mapping("tcp")
-            if tcp is None:
+            retried = False
+            try:
+                replies = await pair()
+            except (TimeoutError, asyncio.TimeoutError):
+                if (not held or old_deadline - time.monotonic() <= 1 or generation != self.state.generation
+                        or (old_port, old_deadline) != (self.state.port, self.state.port_deadline)):
+                    return False
+                retried = True
+                replies = await pair()
+            if replies is None:
                 return False
 
+            udp, tcp = replies
             deadline = min(udp[1], tcp[1])
-            if generation != self.state.generation or deadline <= time.monotonic():
+            now = time.monotonic()
+            if (generation != self.state.generation or deadline <= now
+                    or (held and (now >= old_deadline or
+                                  (old_port, old_deadline) != (self.state.port, self.state.port_deadline)))
+                    or (scoped_gate and (self.state.gate_open is not True or self.state.authorization_deadline <= now))
+                    or (retried and udp[0] != old_port)):
                 return False
             if udp[0] != tcp[0]:
                 log.warning(f"NAT-PMP protocol port mismatch: UDP={udp[0]}, TCP={tcp[0]}")
@@ -1149,9 +1181,11 @@ class ProtonProvider(VPNProvider):
                 log.info(f"NAT-PMP forwarded port changed: {previous_port} -> {port}")
             return True
         except Exception:
-            self.forwarding_valid()
             log.warning("NAT-PMP mapping renewal failed or timed out")
             return False
+        finally:
+            if generation == self.state.generation:
+                self.forwarding_valid()
 
     async def refresh_port_forward(self) -> bool:
         """Refresh NAT-PMP port mapping (must be called every ~45 seconds)"""
