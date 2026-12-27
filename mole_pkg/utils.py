@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Optional, TYPE_CHECKING
+from .instance import namespace_prefix
 
 if TYPE_CHECKING:
     from .config import Config
@@ -147,7 +148,35 @@ def write_runtime_readiness(directory: Path, state: VPNState) -> None:
         os.replace(temporary, directory / name)
 
 
-def read_runtime_readiness(directory: Path) -> dict:
+def _validate_readiness_fields(evidence: dict) -> None:
+    """Check evidence before boolean short-circuits can hide malformed fields."""
+    if evidence['connection_mode'] != 'provisioned' or evidence['recovery_mode'] != 'validated':
+        raise ValueError
+    for key in ('tunnel_ready', 'forwarding_ready', 'client_ready', 'forwarding_required', 'client_required'):
+        if type(evidence[key]) is not bool:
+            raise ValueError
+    for key in ('authorization_ready', 'gate_open', 'dns_ready', 'hook_ready'):
+        if evidence[key] is not None and type(evidence[key]) is not bool:
+            raise ValueError
+    for key in ('tunnel_deadline', 'port_deadline', 'authorization_deadline',
+                'gate_verification_deadline', 'dns_deadline', 'credential_deadline', 'credential_expires_at'):
+        value = evidence[key]
+        if key == 'credential_expires_at' and value is None:
+            continue
+        if type(value) not in (int, float) or not math.isfinite(value):
+            raise ValueError
+    if evidence['dns_generation'] is not None and type(evidence['dns_generation']) is not int:
+        raise ValueError
+    if evidence['credential_status'] not in (None, 'valid', 'expiring', 'expired', 'invalid'):
+        raise ValueError
+    port = evidence['port']
+    if port is not None or evidence['forwarding_ready']:
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise ValueError
+
+
+def read_runtime_readiness(directory: Path, *, strict: bool = False) -> dict:
+    """Strict named status distinguishes unreadable or malformed evidence from offline state."""
     blocked = dict(connected=False, tunnel_ready=False, forwarding_ready=False,
                    client_ready=False, hook_ready=None, last_error='no_current_evidence', generation=None, port=None)
     blocked.update(authorization_ready=None, gate_open=None, dns_ready=None,
@@ -155,11 +184,16 @@ def read_runtime_readiness(directory: Path) -> dict:
                    recovery_reason='none', workload_ready=None)
     try:
         evidence = json.loads((directory / 'runtime_readiness.json').read_text())
-        generation = int((directory / 'runtime_generation').read_text())
         if type(evidence['pid']) is not int or type(evidence['generation']) is not int:
-            return blocked
+            raise ValueError
+        generation = int((directory / 'runtime_generation').read_text())
+        if strict and (evidence['pid'] <= 0 or evidence['generation'] < 0 or generation < 0 or
+                       not isinstance(evidence['process_identity'], str) or not evidence['process_identity']):
+            raise ValueError
         if evidence['generation'] != generation or evidence['process_identity'] != _process_identity(evidence['pid']):
             return blocked
+        if strict:
+            _validate_readiness_fields(evidence)
         now = time.monotonic()
         tunnel = evidence['tunnel_ready'] is True and now < float(evidence['tunnel_deadline']) <= now + 3600
         forwarding = (tunnel and evidence['forwarding_ready'] is True and
@@ -209,12 +243,18 @@ def read_runtime_readiness(directory: Path) -> dict:
             for name in ('profile_id', 'profile_revision', 'activation_status'):
                 value = evidence.get(name)
                 result[name] = value if isinstance(value, str) and re.fullmatch(r'[a-z0-9_-]{1,64}', value) else None
+                if strict and value is not None and result[name] is None:
+                    raise ValueError
             if not credential_valid:
                 result.update(workload_ready=False, authorization_ready=False, gate_open=False, client_ready=False)
             if type(evidence.get('dns_generation')) is not int or evidence['dns_generation'] != generation:
                 result.update(dns_ready=False, workload_ready=False)
         return result
-    except (OSError, ValueError, TypeError, KeyError, IndexError):
+    except (FileNotFoundError, ProcessLookupError):
+        return blocked
+    except (OSError, ValueError, TypeError, KeyError, IndexError, OverflowError, RecursionError):
+        if strict:
+            raise ValueError('Runtime readiness unavailable') from None
         return blocked
 
 
@@ -273,7 +313,7 @@ async def async_run_command(cmd: list, timeout: float, env=None,
 
 async def async_run_in_netns(cmd: list, netns: str, timeout: float,
                              env=None) -> subprocess.CompletedProcess:
-    return await async_run_command(['ip', 'netns', 'exec', netns] + cmd,
+    return await async_run_command(namespace_prefix(netns) + cmd,
                                    timeout, env=env)
 
 
@@ -427,7 +467,7 @@ def sanitize_for_log(text: str, max_length: int = 200) -> str:
 
 def run_in_netns(cmd: list, netns: str, check: bool = True, env: dict = None) -> subprocess.CompletedProcess:
     """Run a command inside a network namespace"""
-    return run_cmd(["ip", "netns", "exec", netns] + cmd, check=check, env=env)
+    return run_cmd(namespace_prefix(netns) + cmd, check=check, env=env)
 
 
 class VPNProvider(ABC):

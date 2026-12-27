@@ -213,6 +213,29 @@ class ProfileStoreSafety(ProfileModule):
         with self.assertRaises(ValueError):
             self.p.load_bundle(self.root, revision, 1000)
 
+    def test_provider_expiry_import_preserves_activation_and_same_key_guards(self):
+        value = manifest()
+        row = value['profiles'][0]
+        del row['expiry_evidence'], row['expires_at']
+        write_private(self.input, json.dumps(value))
+        before = self.input.read_bytes()
+        lookup = Mock(return_value=dict(expires_at=2000, expiry_evidence=dict(
+            kind='provider_record', observed_at=1000, reference='proton-certificate-list')))
+        revision = self.store.stage(self.input, 1000, resolve_expiry=lookup)
+        lookup.assert_called_once_with(PUBLIC)
+        self.assertEqual(self.input.read_bytes(), before)
+        self.assertEqual(self.store.inspect(revision, 1000)['profiles'][0]['expires_at'], 2000)
+        self.assertIsNone(self.store.read_activation())
+        self.assertFalse((self.root / 'current.json').exists())
+        with patch.object(time, 'time', return_value=2000):
+            with self.assertRaises(ValueError):
+                self.store.request_activation(revision, 0)
+        lookup.return_value['expires_at'] = 3000
+        with self.assertRaises(ValueError):
+            self.store.stage(self.input, 1000, resolve_expiry=lookup)
+        self.assertIsNone(self.store.read_activation())
+        self.assertEqual(list((self.root / 'bundles').iterdir())[0].name, revision)
+
     def test_hostile_paths_and_interrupted_publish(self):
         leaf = self.source / 'first.conf'
         leaf.unlink()

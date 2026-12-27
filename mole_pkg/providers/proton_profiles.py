@@ -1,6 +1,7 @@
 """Proton runtime using approved local profiles, never account APIs."""
 import asyncio
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ from .proton_transport import ProtonTransportProvider
 from ..profiles import (CLOCK_SYNC_COMMAND, ProfileError, ProfileStore, _atomic, _require_clock_sync,
                         canonical_profile_candidate, credential_deadline, load_bundle)
 from ..recovery import ApprovedServerPolicy
+from ..utils import log
 
 
 class ProvisionedProtonProvider(ProtonTransportProvider):
@@ -193,6 +195,22 @@ class ProvisionedProtonProvider(ProtonTransportProvider):
                 return False
             record = next(r for r in self._bundle.profiles if r.id == selected['profile_id'])
             profile = record.profile
+            from ..instance import Instance
+            from ..client_claims import owner_for, reserve
+            owner = owner_for(self.config)
+            if owner is not None:
+                if isinstance(owner, Instance) and ipaddress.IPv4Interface(profile.address).ip in owner.subnet:
+                    log.error('Provisioned tunnel address overlaps the named transit network')
+                    return False
+                selected = dict(selected)
+                try:
+                    await reserve(owner, record.credential_public_key)
+                except (RuntimeError, ValueError, OSError, asyncio.TimeoutError):
+                    log.error('Provisioned client identity is in use or could not be reserved')
+                    return False
+                # Inventory and lock waits may outlive the selection or its deadline.
+                if self._selected_server != selected or not self.authorization_current(selected):
+                    return False
             lines = ['[Interface]', 'PrivateKey = ' + profile.private_key,
                      'Address = ' + profile.address]
             if self.config.wg_dns_in_conf:

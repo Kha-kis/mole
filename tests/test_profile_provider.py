@@ -203,6 +203,30 @@ class ProfileProvider(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await self.provider.get_server())
             self.assertEqual(self.provider._selected_server['name'], 'US#2')
 
+    async def test_named_registration_rechecks_selection_after_reservation(self):
+        from mole_pkg.instance import Instance
+
+        self.config.instance = Instance('alpha', '10.230.12.0/30')
+        self.assertTrue(await self.provider.prepare_recovery())
+        for change in ('expired', 'replaced'):
+            with self.subTest(change=change):
+                self.assertTrue(await self.provider.get_server())
+                selected = self.provider._selected_server
+                key = selected['credential_public_key']
+
+                async def during_reservation(instance, reserved):
+                    self.assertEqual(reserved, key)
+                    if change == 'expired':
+                        self.provider._deadlines[key] = 0
+                    else:
+                        self.provider._selected_server = None
+
+                with patch.dict(self.provider._deadlines), patch(
+                        'mole_pkg.client_claims.reserve', side_effect=during_reservation) as reserve:
+                    self.assertFalse(await self.provider.register_wireguard())
+                    reserve.assert_awaited_once_with(self.config.instance, key)
+                self.assertFalse((self.root / 'mole.conf').exists())
+
     async def test_private_render_and_binding(self):
         self.assertTrue(await self.provider.prepare_recovery())
         self.assertTrue(await self.provider.get_server())

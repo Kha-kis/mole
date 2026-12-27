@@ -287,7 +287,8 @@ class ExitValidator:
         try:
             command = self._observer_command or [sys.executable, '-m', 'mole_pkg.validation_worker']
             with validation_stage('admission'):
-                async with owned_child(['ip', 'netns', 'exec', self.config.netns] + list(command)) as process:
+                from .instance import namespace_prefix
+                async with owned_child(namespace_prefix(self.config.netns) + list(command)) as process:
                     ready = await asyncio.wait_for(_json_line(process), 2)
                     if ready != {'ready': True, 'pid': process.pid}:
                         raise RuntimeError('observer barrier failed')

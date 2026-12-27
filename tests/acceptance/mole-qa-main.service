@@ -1,0 +1,11 @@
+[Unit]
+DefaultDependencies=no
+OnFailure=mole-qa-failed.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=140
+StandardOutput=append:/run/qa-report.log
+StandardError=inherit
+ExecStart=/usr/bin/python3 -B /qa/tests/acceptance/multi_instance.py select-scenario
+ExecStart=/usr/bin/systemctl --system --force exit 0

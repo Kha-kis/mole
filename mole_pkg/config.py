@@ -18,6 +18,7 @@ from .constants import (
     DEFAULT_WG_CONF,
     DEFAULT_PROTON_CLIENT_VERSION,
 )
+from .instance import CONFIG_ROOT, configure_instance, read_private
 
 
 def validate_proton_client_version(value: str) -> str:
@@ -34,7 +35,8 @@ def load_config(config_path: str = DEFAULT_CONFIG_FILE) -> Dict[str, str]:
     # Load from config file
     config_file = Path(config_path)
     if config_file.exists():
-        with open(config_file) as f:
+        named = CONFIG_ROOT in config_file.absolute().parents
+        with (read_private(config_file.absolute()) if named else open(config_file)) as f:
             for line in f:
                 line = line.strip()
                 if line and not line.startswith('#') and '=' in line:
@@ -57,7 +59,7 @@ def load_config(config_path: str = DEFAULT_CONFIG_FILE) -> Dict[str, str]:
 class Config:
     """Application configuration"""
     def __init__(self, config_path: str = DEFAULT_CONFIG_FILE):
-        self._data = load_config(config_path)
+        self.instance, self._data = configure_instance(config_path, load_config(config_path))
 
     def get(self, key: str, default: Any = None) -> Any:
         return self._data.get(key, default)
@@ -882,9 +884,9 @@ def validate_config(config_path: str = DEFAULT_CONFIG_FILE) -> Tuple[bool, List[
             if not auth_file:
                 continue
             try:
-                with open(auth_file, encoding='utf-8') as handle:
+                with (read_private(auth_file) if config.instance else open(auth_file, encoding='utf-8')) as handle:
                     credential = handle.readline().rstrip('\r\n')
-            except OSError:
+            except (OSError, ValueError, RuntimeError):
                 errors.append(
                     f"{setting} is not readable: {auth_file}"
                 )

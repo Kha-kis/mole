@@ -1,0 +1,4 @@
+[Unit]
+DefaultDependencies=no
+Requires=mole-qa-main.service
+After=mole-qa-main.service

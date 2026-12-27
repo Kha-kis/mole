@@ -13,14 +13,18 @@ import sys
 import time
 import random
 import secrets
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Optional, List, cast
 
 from . import __version__
+from .client_claims import owner_for, standalone_client
 from .config import Config
 from .constants import DEFAULT_CONFIG_FILE
+from .instance import Instance, named_lock, namespace_prefix, notify_network_ready, trusted_path
+from .instance_network import pin_owned_namespace
 from .network import async_setup_namespace, async_disconnect_vpn, async_allow_vpn_server_ip, ValidationGate
 from .validation import (Attempt, ExitValidator, AuthorizationDenied, configuration_digest,
                          ValidationStageError, VALIDATION_STAGES)
@@ -141,6 +145,18 @@ class Mole:
         self._api_proc: Optional[subprocess.Popen] = None
 
     async def run(self):
+        instance = getattr(self.config, 'instance', None)
+        if isinstance(instance, Instance):
+            trusted_path(instance.config_dir / 'config', regular=True, private=True)
+            trusted_path(instance.config_dir / 'qbittorrent.auth', regular=True, private=True)
+            with named_lock(instance.state_dir, 'daemon.lock'):
+                return await self._run(instance)
+        if self._profile_mode:
+            with standalone_client(self.config):
+                return await self._run()
+        return await self._run()
+
+    async def _run(self, instance=None):
         """Main entry point"""
         log.info("=" * 60)
         log.info(f"MOLE v{__version__} - Managed Obfuscated Link Environment")
@@ -164,7 +180,7 @@ class Mole:
             restart_trigger.unlink()
 
         self.config.validate_proton_recovery()
-        root, gate, startup_scope = None, None, None
+        root, gate, startup_scope, pending = None, None, None, None
         if self._profile_mode:
             store = self.provider.store
             pending = store.read_activation()
@@ -188,7 +204,8 @@ class Mole:
             namespaces = await async_run_command(['ip', 'netns', 'list'], 5)
             present = (namespaces.returncode==0 and self.config.netns in
                        [line.split()[0] for line in namespaces.stdout.splitlines() if line.split()])
-            if present:
+            # An existing named namespace is untrusted until the worker has checked ownership.
+            if present and instance is None:
                 await gate.check_support(root)
                 if startup_scope is None:
                     await gate.quarantine(None)
@@ -196,6 +213,10 @@ class Mole:
                     await gate.quarantine(None, trial=startup_scope)
 
         await async_setup_namespace(self.config)
+        with pin_owned_namespace(instance) if instance is not None else nullcontext():
+            await self._serve(instance, gate, root, startup_scope, pending)
+
+    async def _serve(self, instance, gate, root, startup_scope, pending):
         if self._validated_mode:
             if gate is None or root is None:
                 raise RuntimeError('validated recovery was not prepared')
@@ -204,6 +225,13 @@ class Mole:
                 await gate.quarantine(None)
             else:
                 await gate.quarantine(None, trial=startup_scope)
+
+        if (owner_for(self.config) is not None and self._profile_blocked
+                and (pending is None or pending.phase != 'trial')):
+            # A crash can leave a blocked result with an installed link.
+            await async_disconnect_vpn(self.config)
+        if instance is not None:
+            notify_network_ready()
 
         # Start DNS server in namespace if enabled (must start BEFORE VPN connects)
         if self.config.dot_enabled:
@@ -610,7 +638,7 @@ class Mole:
         from .validation_worker import DNS_PROBE_BUDGET
         try:
             resolvers = resolver_endpoints(self.config, self._configured_resolvers())
-            result = await bounded_json_command(['ip', 'netns', 'exec', self.config.netns,
+            result = await bounded_json_command([*namespace_prefix(self.config.netns),
                 sys.executable, '-m', 'mole_pkg.validation_worker', 'dns'],
                 dict(resolvers=resolvers), DNS_PROBE_BUDGET + 1)
             return result.get('dns_ready') is True
@@ -714,7 +742,7 @@ class Mole:
         log.info("Starting DNS server in namespace...")
 
         cmd = [
-            "ip", "netns", "exec", self.config.netns,
+            *namespace_prefix(self.config.netns),
             sys.executable, "-m", "mole_pkg.services.dns_main",
             "--bind", self.config.dot_bind,
             "--port", str(self.config.dot_port),
@@ -1180,7 +1208,11 @@ class Mole:
         # Bring down existing connection
         self._installed_peer_key = self._installed_generation = None
         try:
-            await async_run_in_netns(["wg-quick", "down", self.config.wg_conf], netns, timeout=30)
+            if owner_for(self.config) is not None:
+                await async_disconnect_vpn(
+                    self.config, keep=self.provider._selected_server['credential_public_key'])
+            else:
+                await async_run_in_netns(["wg-quick", "down", self.config.wg_conf], netns, timeout=30)
 
             # Allow traffic to VPN server IP through the kill switch.
             await async_allow_vpn_server_ip(self.config, self.state.server_ip, old_server_ip)
@@ -1648,6 +1680,15 @@ class Mole:
         except (OSError, ValueError):
             return False
         self._profile_journal_cleanup = None
+        owner = owner_for(self.config)
+        if owner is not None and self._validation_attempt is not None:
+            from .client_claims import release_after_down
+            try:
+                release_after_down(owner, self._validation_attempt.candidate['credential_public_key'])
+            except (RuntimeError, OSError, ValueError):
+                # The selected key is still reserved. Reconcile extra claims
+                # on the next verified down, never undo a durable commit.
+                log.warning('Client reservation cleanup deferred until next teardown')
         return True
 
     def _publish_profile_activation(self, request, status):
@@ -1715,6 +1756,10 @@ class Mole:
         try:
             async def trial():
                 nonlocal committed
+                owner = owner_for(self.config)
+                if owner is not None:
+                    from .client_claims import reserve_rollback
+                    await reserve_rollback(owner, store, request)
                 await self._quarantine_profile_relays()
                 if not await self._wait_profile_activation('profile_activation', trial_deadline):
                     return False
@@ -1796,6 +1841,11 @@ class Mole:
         finally:
             self._profile_trial_scope = None
             self._publish_readiness()
+            if owner_for(self.config) is not None:
+                try:
+                    await async_disconnect_vpn(self.config)
+                except (OSError, RuntimeError, ValueError, asyncio.TimeoutError):
+                    log.warning('Blocked tunnel teardown unconfirmed; retaining client reservations')
         return False
 
     async def _recover_interrupted_activation(self, request):

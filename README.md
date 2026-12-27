@@ -219,6 +219,13 @@ QB_USER=youruser
 
 ## Usage
 
+For multiple opt-in native Proton/qBittorrent pairs on one Linux host, use
+the [named service templates](examples/systemd/README.md). The ordinary
+`mole.service` commands below still target the unnamed deployment.
+Use `mole status --config /etc/mole/instances/alpha/config` for a named
+pair. A queued profile or an active service alone does not establish
+workload readiness.
+
 ### Start the service
 
 ```bash
@@ -423,6 +430,39 @@ mole profiles import --manifest /private/import/manifest.json
 mole profiles inspect --bundle REVISION --json
 mole profiles activate --bundle REVISION
 ```
+
+For manually downloaded Proton WireGuard files, look up the expiry without
+importing or activating anything:
+
+```text
+mole profiles proton-expiry --wireguard /private/import/first.conf --wireguard /private/import/second.conf
+```
+
+For a profile store owned by your non-root user, stage a bundle in one step with
+`mole profiles import --from-proton --manifest /private/import/manifest.json`.
+With `--from-proton`, omit `expires_at` and `expiry_evidence` from each manifest
+entry. The rest of the manifest and profile requirements are unchanged.
+
+Both commands use a separate interactive Proton sign-in, Proton's current
+`proton-core` package with its pinned aiohttp transport, Python's
+`cryptography` package, and libsodium. Get Proton's client libraries from
+its official package repository. Run the lookup as an unprivileged user so
+the SDK keeps its temporary account data out of system directories. For a
+root-owned profile store, first run the lookup as the non-root user. Copy only
+the matching `expires_at` and `expiry_evidence` into each private manifest entry.
+Then run the normal import as root without `--from-proton`.
+Keep the input files and lookup receipt private. A matched record includes
+`credential_public_key_sha256`, the SHA-256 fingerprint of the decoded client
+public key. The live test tools require a fresh, matching receipt for staged
+checks. This fingerprint is not an extra field in the import manifest.
+Mole reads Proton's certificate list and matches the exact client
+key locally. It does not send the WireGuard private key to Proton, save the
+account session, or change the certificates. Missing, expired, or conflicting
+records prevent import. Manual import remains available, and the service never
+signs into Proton to refresh expiry dates or renew credentials.
+If the SDK cannot reach Proton over its pinned HTTPS transport, the command
+stops before prompting for credentials. Use the dashboard and manual import
+instead of disabling certificate verification.
 
 On initial setup, queue activation, reload systemd, then start `mole.service` to
 process the request. Import only stages private files. Activate queues a

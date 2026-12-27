@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-27
+
+### Added
+- Opt-in named systemd pairs for provisioned Proton and qBittorrent. Each
+  name has its own network namespace, DNS, client profile and state. The
+  existing unnamed services are not migrated or enabled by the templates.
+- Optional interactive Proton expiry lookup and import. Standalone lookup
+  receipts bind the expiry to the source credential's public-key fingerprint.
+- Disconnected acceptance tests for paired service restarts, activation
+  rollback, lease rotation, expiry and recovery. The release gate tests the
+  actual Git archive against an unmodified baseline.
+
+### Fixed
+- Reserve active named client identities across trials, verify teardown
+  before reuse and stop a failed first activation. Reject a named resolver
+  the client cannot use and keep status queries scoped to the selected pair.
+- Allow qBittorrent connection checks with Python 3.8 strings.
+- Hold the verified network namespace through shutdown and verify it before
+  every named client start. Coordinate key reservations across provisioned
+  services during renewal and wait for concurrent firewall updates.
+- Recheck profile authorization after reservation. Suppress stale readiness
+  and expired port information when inspecting named services.
+- Retry a dropped tracker DNS reply within the existing test timeout, report
+  peer handshake failures by stage, and handle duplicate UDP acknowledgements.
+
 ## [0.8.0] - 2026-12-16
 
 ### Added

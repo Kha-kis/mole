@@ -1,0 +1,24 @@
+[Unit]
+Description=MOLE VPN instance %i
+After=network-online.target
+Wants=network-online.target qbittorrent-mole@%i.service
+StartLimitIntervalSec=120
+StartLimitBurst=4
+
+[Service]
+Type=notify
+NotifyAccess=main
+Slice=system.slice
+Delegate=yes
+StateDirectory=mole-instances/%i
+StateDirectoryMode=0700
+UMask=0077
+ExecStartPre=/usr/bin/mkdir -p -m 0700 /sys/fs/cgroup/system.slice/mole@%i.service/mole-probes
+ExecStart=/usr/local/bin/mole run --config /etc/mole/instances/%i/config
+TimeoutStartSec=180
+TimeoutStopSec=60
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

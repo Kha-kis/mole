@@ -13,6 +13,7 @@ from abc import ABC, abstractmethod
 from typing import Optional, TYPE_CHECKING
 
 from ..utils import log
+from ..instance import Instance, read_private
 
 if TYPE_CHECKING:
     from ..config import Config
@@ -65,7 +66,8 @@ class QBittorrentClient(TorrentClient):
             return request
 
         try:
-            with open(auth_file, encoding="utf-8") as handle:
+            named = isinstance(getattr(self.config, 'instance', None), Instance)
+            with (read_private(auth_file) if named else open(auth_file, encoding="utf-8")) as handle:
                 credential = handle.readline().rstrip("\r\n")
         except OSError as exc:
             raise RuntimeError(
@@ -132,7 +134,9 @@ class QBittorrentClient(TorrentClient):
         `Failed to get qBittorrent connection status: HTTP Error 404`
         in the logs. Strip the trailing `/app` segment before appending.
         """
-        api_v2 = self.config.qb_api_url.removesuffix("/app")
+        api_v2 = self.config.qb_api_url
+        if api_v2.endswith("/app"):
+            api_v2 = api_v2[:-4]
         url = f"{api_v2}/transfer/info"
         timeout = self.config.qb_api_timeout
 

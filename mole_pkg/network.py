@@ -16,9 +16,15 @@ from pathlib import Path
 from typing import Optional, Tuple, TYPE_CHECKING
 
 from .utils import log, run_cmd, run_in_netns, async_run_command, async_run_in_netns
+from .instance import Instance, NETNS_PREFIX, namespace_path
 
 if TYPE_CHECKING:
     from .config import Config
+
+
+def _safe_cgroup_path(relative):
+    return ('..' not in relative.parts and
+            re.fullmatch(r'[A-Za-z0-9_./@-]+', str(relative)) is not None)
 
 
 def _bounded_gate(method):
@@ -52,8 +58,7 @@ class TrialScope:
 
     def socket_scope(self):
         relative = self.cgroup.relative_to('/sys/fs/cgroup')
-        if (not 1 <= len(relative.parts) <= 254 or '..' in relative.parts or
-                not re.fullmatch(r'[A-Za-z0-9_./-]+', str(relative))):
+        if not 1 <= len(relative.parts) <= 254 or not _safe_cgroup_path(relative):
             raise ValueError('invalid trial service cgroup')
         depth = len(relative.parts)
         # A lookup one level deeper fails for an exact service socket. A
@@ -146,14 +151,14 @@ class ValidationGate:
         """Kernel validation only; do not commit a table during preflight."""
         import secrets
         relative = Path(root).relative_to('/sys/fs/cgroup')
-        if not re.fullmatch(r'[A-Za-z0-9_./-]+', str(relative)):
+        if not _safe_cgroup_path(relative):
             raise RuntimeError('unsupported probe cgroup path')
         table = 'inet mole_check_' + secrets.token_hex(8)
         script = self.closed_rules().replace(self.TABLE, table)
         script += (f'add set {table} fence {{ type mark; flags timeout; timeout 90s; }}\n'
                    f'add rule {table} probes_out meta mark & 0x0 @fence '
                    f'socket cgroupv2 level {len(relative.parts)} "{relative}" accept\n')
-        result = await async_run_command(['nsenter', '--net=/run/netns/' + self.netns, '--',
+        result = await async_run_command(['nsenter', '--net=' + namespace_path(self.netns), '--',
             'nft', '--check', '-f', '-'], 5, input_data=script.encode())
         if result.returncode:
             raise RuntimeError('validated recovery enforcement unsupported')
@@ -234,7 +239,7 @@ class ValidationGate:
     async def _command(self, script, *, echo=False, check=False):
         # ip-netns-exec remounts sysfs and hides cgroup v2 on some hosts.
         # Enter only the network namespace so nft can resolve the private leaf.
-        result = await async_run_command(['nsenter', '--net=/run/netns/' + self.netns, '--', 'nft',
+        result = await async_run_command(['nsenter', '--net=' + namespace_path(self.netns), '--', 'nft',
                                           *(['-je'] if echo else []),
                                           *(['--check'] if check else []), '-f', '-'],
                                          5, input_data=script.encode())
@@ -244,7 +249,7 @@ class ValidationGate:
             return json.loads(result.stdout)['nftables']
 
     async def _table(self):
-        result = await async_run_command(['nsenter', '--net=/run/netns/' + self.netns, '--',
+        result = await async_run_command(['nsenter', '--net=' + namespace_path(self.netns), '--',
                                           'nft', '-j', 'list', 'table', 'inet', 'mole_validation'], 5)
         if result.returncode:
             raise RuntimeError('validation gate verification failed')
@@ -252,13 +257,17 @@ class ValidationGate:
 
     async def _verify_base(self):
         entries = await self._table()
+        self.verify_hooks(entries)
+        return entries
+
+    @staticmethod
+    def verify_hooks(entries):
         chains = {x['chain']['name']: x['chain'] for x in entries if 'chain' in x}
         for hook in ('output', 'input', 'forward'):
             chain = chains.get(hook, {})
             if (chain.get('type') != 'filter' or chain.get('policy') != 'drop' or
                     chain.get('prio') != -150 or chain.get('hook') != hook):
                 raise RuntimeError('validation gate is not fail closed')
-        return entries
 
     @staticmethod
     def _rule_proof(rule):
@@ -459,7 +468,7 @@ class ValidationGate:
             raise ValueError('invalid probe destinations')
         relative = Path(group).relative_to('/sys/fs/cgroup')
         path = str(relative)
-        if not re.fullmatch(r'[A-Za-z0-9_./-]+', path) or '..' in relative.parts:
+        if not _safe_cgroup_path(relative):
             raise ValueError('invalid observer cgroup')
         name = 'p_' + round_.id[:24]
         async with self.lock:
@@ -612,6 +621,13 @@ def disable_ipv6_in_namespace(netns: str) -> None:
 
 def setup_namespace(config: "Config") -> None:
     """Setup network namespace and veth pair"""
+    instance = getattr(config, 'instance', None)
+    if isinstance(instance, Instance):
+        from .instance_network import setup_named
+        setup_named(config, instance, sys.modules[__name__])
+        return
+    if config.netns.startswith(NETNS_PREFIX):
+        raise ValueError('legacy setup cannot touch a named instance')
     netns = config.netns
 
     # Create namespace if needed
@@ -658,6 +674,9 @@ def setup_namespace(config: "Config") -> None:
 async def async_setup_namespace(config: "Config") -> None:
     request = dict(netns=config.netns, veth_host_ip=config.veth_host_ip,
                    veth_vpn_ip=config.veth_vpn_ip, host_interface=config.host_interface)
+    instance = getattr(config, 'instance', None)
+    if isinstance(instance, Instance):
+        request.update(instance_name=instance.name, instance_subnet=str(instance.subnet))
     env = dict(os.environ)
     env['PYTHONPATH'] = str(Path(__file__).resolve().parents[1]) + os.pathsep + env.get('PYTHONPATH', '')
     result = await async_run_command([sys.executable, '-m', 'mole_pkg.network_worker'],
@@ -668,9 +687,12 @@ async def async_setup_namespace(config: "Config") -> None:
 
 async def async_allow_vpn_server_ip(config: "Config", server_ip: str,
                                    old_server_ip: str = None) -> None:
+    named = isinstance(getattr(config, 'instance', None), Instance)
+    iptables = ['iptables', '-w', '5'] if named else ['iptables']
+
     async def command(args, required=True):
-        result = await async_run_in_netns(args, config.netns, timeout=10)
-        if required and result.returncode != 0:
+        result = await async_run_in_netns(iptables + args, config.netns, timeout=10)
+        if result.returncode and (required or (named and result.returncode != 1)):
             raise RuntimeError('VPN endpoint policy failed')
         return result
 
@@ -679,19 +701,57 @@ async def async_allow_vpn_server_ip(config: "Config", server_ip: str,
         # Remove all old duplicates, but bound reconciliation even if the ruleset
         # is being changed by an unexpected writer.
         for _ in range(32):
-            if (await command(['iptables', '-C'] + rule, False)).returncode != 0:
+            if (await command(['-C'] + rule, False)).returncode != 0:
                 break
-            await command(['iptables', '-D'] + rule)
+            await command(['-D'] + rule)
         else:
             raise RuntimeError('VPN endpoint policy did not converge')
     rule = ['OUTPUT', '-o', 'veth-vpn', '-d', server_ip, '-j', 'ACCEPT']
-    if (await command(['iptables', '-C'] + rule, False)).returncode != 0:
-        await command(['iptables', '-I', 'OUTPUT', '3'] + rule[1:])
-    await command(['iptables', '-C'] + rule)
+    if (await command(['-C'] + rule, False)).returncode != 0:
+        await command(['-I', 'OUTPUT', '3'] + rule[1:])
+    await command(['-C'] + rule)
 
 
-async def async_disconnect_vpn(config: "Config") -> None:
-    await async_run_in_netns(['wg-quick', 'down', config.wg_conf], config.netns, timeout=30)
+async def _wireguard_present(config):
+    # An unsuccessful "ip link show dev ..." cannot distinguish an absent
+    # device from a missing namespace, permissions failure or broken helper.
+    inventory = ['ip', '-j', '-d', 'link', 'show']
+    if config.netns.startswith(NETNS_PREFIX):
+        result = await async_run_in_netns(inventory, config.netns, timeout=4)
+    else:
+        # Link inventory doesn't need ip-netns-exec's filesystem remounts.
+        prefix = ['nsenter', '--net=' + namespace_path(config.netns), '--']
+        result = await async_run_command(prefix + inventory, timeout=4)
+    try:
+        links = json.loads(result.stdout)
+    except (TypeError, ValueError):
+        raise RuntimeError('invalid tunnel interface inventory') from None
+    if (result.returncode or not isinstance(links, list)
+            or not all(isinstance(row, dict) and isinstance(row.get('ifname'), str) for row in links)
+            or not any(row['ifname'] == 'lo' for row in links)):
+        raise RuntimeError('cannot verify tunnel interface inventory')
+    name = Path(config.wg_conf).stem
+    for row in links:
+        if row['ifname'] == name:
+            if row.get('linkinfo', {}).get('info_kind') != 'wireguard':
+                raise RuntimeError('refusing to stop a different link type')
+            return True
+    return False
+
+
+async def async_disconnect_vpn(config: "Config", *, keep=None) -> None:
+    from .client_claims import owner_for, release_after_down
+    owner = owner_for(config)
+    if owner is None:
+        await async_run_in_netns(['wg-quick', 'down', config.wg_conf], config.netns, timeout=30)
+        return
+    if await _wireguard_present(config):
+        result = await async_run_in_netns(['wg-quick', 'down', config.wg_conf], config.netns, timeout=30)
+        if await _wireguard_present(config):
+            raise RuntimeError('tunnel interface remains after shutdown')
+        if result.returncode:
+            raise RuntimeError('tunnel shutdown did not complete cleanly')
+    release_after_down(owner, keep)
 
 
 def setup_killswitch(config: "Config") -> None:
@@ -701,63 +761,66 @@ def setup_killswitch(config: "Config") -> None:
     to ensure they match the current version's expected configuration.
     """
     netns = config.netns
+    instance = getattr(config, 'instance', None)
+    management = instance.host_ip + '/32' if isinstance(instance, Instance) else '10.200.200.0/24'
+    iptables = ['iptables', '-w', '5'] if isinstance(instance, Instance) else ['iptables']
     log.info("Setting up kill switch...")
 
     # Keep rule rebuilds fail-closed, including the interval after flushing.
-    run_in_netns(["iptables", "-P", "OUTPUT", "DROP"], netns)
-    run_in_netns(["iptables", "-P", "INPUT", "DROP"], netns)
+    run_in_netns([*iptables, "-P", "OUTPUT", "DROP"], netns)
+    run_in_netns([*iptables, "-P", "INPUT", "DROP"], netns)
 
     # Always flush and reapply rules (idempotent)
     # This ensures rules are always correct even after upgrades
-    run_in_netns(["iptables", "-F", "OUTPUT"], netns, check=False)
-    run_in_netns(["iptables", "-F", "INPUT"], netns, check=False)
+    run_in_netns([*iptables, "-F", "OUTPUT"], netns, check=False)
+    run_in_netns([*iptables, "-F", "INPUT"], netns, check=False)
 
     # Allow loopback
     run_in_netns([
-        "iptables", "-A", "OUTPUT", "-o", "lo", "-j", "ACCEPT"
+        *iptables, "-A", "OUTPUT", "-o", "lo", "-j", "ACCEPT"
     ], netns, check=False)
     run_in_netns([
-        "iptables", "-A", "INPUT", "-i", "lo", "-j", "ACCEPT"
+        *iptables, "-A", "INPUT", "-i", "lo", "-j", "ACCEPT"
     ], netns, check=False)
 
-    # Allow traffic on veth-vpn ONLY to local subnet (10.200.200.0/24)
+    # Allow traffic on veth-vpn only to the configured host management boundary.
     # This prevents leaks - traffic cannot route to internet via veth
     # VPN server IP will be added separately by allow_vpn_server_ip()
     run_in_netns([
-        "iptables", "-A", "OUTPUT", "-o", "veth-vpn",
-        "-d", "10.200.200.0/24", "-j", "ACCEPT"
+        *iptables, "-A", "OUTPUT", "-o", "veth-vpn",
+        "-d", management, "-j", "ACCEPT"
     ], netns, check=False)
     run_in_netns([
-        "iptables", "-A", "INPUT", "-i", "veth-vpn",
-        "-s", "10.200.200.0/24", "-j", "ACCEPT"
+        *iptables, "-A", "INPUT", "-i", "veth-vpn",
+        "-s", management, "-j", "ACCEPT"
     ], netns, check=False)
 
     # Allow traffic on mole (WireGuard) interface
     run_in_netns([
-        "iptables", "-A", "OUTPUT", "-o", "mole", "-j", "ACCEPT"
+        *iptables, "-A", "OUTPUT", "-o", "mole", "-j", "ACCEPT"
     ], netns, check=False)
     run_in_netns([
-        "iptables", "-A", "INPUT", "-i", "mole", "-j", "ACCEPT"
+        *iptables, "-A", "INPUT", "-i", "mole", "-j", "ACCEPT"
     ], netns, check=False)
 
     # Allow established/related connections
     run_in_netns([
-        "iptables", "-A", "INPUT", "-m", "state",
+        *iptables, "-A", "INPUT", "-m", "state",
         "--state", "ESTABLISHED,RELATED", "-j", "ACCEPT"
     ], netns, check=False)
 
     # The marker must drop, never unconditionally accept before the final drop.
     run_in_netns([
-        "iptables", "-A", "OUTPUT", "-m", "comment",
+        *iptables, "-A", "OUTPUT", "-m", "comment",
         "--comment", "mole-killswitch", "-j", "DROP"
     ], netns, check=False)
 
     # Drop everything else (kill switch)
     run_in_netns([
-        "iptables", "-A", "OUTPUT", "-j", "DROP"
+        *iptables, "-A", "OUTPUT", "-j", "DROP"
     ], netns, check=False)
     run_in_netns([
-        "iptables", "-A", "INPUT", "-j", "DROP"
+        *iptables, "-A", "INPUT", "-j", "DROP"
     ], netns, check=False)
 
     log.info("Kill switch enabled - traffic blocked if VPN drops")
@@ -797,6 +860,8 @@ def allow_vpn_server_ip(config: "Config", server_ip: str, old_server_ip: str = N
 
 def cleanup_namespace(netns: str) -> None:
     """Cleanup network namespace and related interfaces"""
+    if netns.startswith(NETNS_PREFIX):
+        raise ValueError('legacy cleanup cannot touch a named instance')
     log.info(f"Cleaning up namespace '{netns}'...")
 
     # Delete veth pair (this automatically removes both ends)

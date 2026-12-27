@@ -301,6 +301,19 @@ class ActivationRequest:
             previous_profile_id=self.previous_profile_id, phase=self.phase)
 
 
+@_fixed_errors
+def credential_public_key(private_key):
+    result = subprocess.run(['wg', 'pubkey'], input=(_key(private_key) + '\n').encode(),
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5, check=True)
+    return _key(result.stdout.decode('ascii').strip())
+
+
+def source_owner():
+    if os.geteuid() == 0 and os.environ.get('SUDO_UID', '').isdigit():
+        return int(os.environ['SUDO_UID'])
+    return os.getuid()
+
+
 def _record(row, raw, now, importing):
     required = {'id', 'server_name', 'hostname', 'country', 'file', 'endpoint_ip',
                 'endpoint_port', 'peer_public_key', 'expires_at', 'expiry_evidence', 'p2p', 'natpmp'}
@@ -329,9 +342,7 @@ def _record(row, raw, now, importing):
         raise ProfileError()
     digest = hashlib.sha256(raw).hexdigest()
     if importing:
-        result = subprocess.run(['wg', 'pubkey'], input=(profile.private_key + '\n').encode(),
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5, check=True)
-        public = _key(result.stdout.decode('ascii').strip())
+        public = credential_public_key(profile.private_key)
     else:
         if digest != row['sha256']:
             raise ProfileError()
@@ -464,14 +475,12 @@ class ProfileStore:
         return _number(clock['deadlines'].get(identity))
 
     @_fixed_errors
-    def stage(self, manifest_path: Path, now_wall: float) -> str:
+    def stage(self, manifest_path: Path, now_wall: float, *, resolve_expiry=None) -> str:
         now = _number(now_wall)
         observed_mono = time.monotonic()
-        source_owner = os.getuid()
-        if os.geteuid() == 0 and os.environ.get('SUDO_UID', '').isdigit():
-            source_owner = int(os.environ['SUDO_UID'])
+        owner = source_owner()
         source = Path(manifest_path)
-        data = _decode(_read(source, source_owner))
+        data = _decode(_read(source, owner))
         if (set(data) != {'schema', 'preferred_id', 'profiles'} or type(data['schema']) is not int or
                 data['schema'] != 1 or not isinstance(data['profiles'], list) or
                 not 1 <= len(data['profiles']) <= 32):
@@ -480,7 +489,15 @@ class ProfileStore:
         for row in data['profiles']:
             if not isinstance(row, dict) or not isinstance(row.get('file'), str) or not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,63}\.conf', row['file']):
                 raise ProfileError()
-            raw = _read(source.parent / row['file'], source_owner)
+            raw = _read(source.parent / row['file'], owner)
+            if resolve_expiry is not None:
+                if 'expires_at' in row or 'expiry_evidence' in row:
+                    raise ProfileError()
+                profile = parse_profile(raw.decode('utf-8'))
+                evidence = resolve_expiry(credential_public_key(profile.private_key))
+                if not isinstance(evidence, dict) or set(evidence) != {'expires_at', 'expiry_evidence'}:
+                    raise ProfileError()
+                row = dict(row, **evidence)
             record = _record(row, raw, now, True)
             records.append(record)
             payloads.append(raw)

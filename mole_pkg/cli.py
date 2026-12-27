@@ -24,6 +24,7 @@ from .config import Config, validate_config
 from .constants import (
     DEFAULT_CONFIG_FILE,
     DEFAULT_CONFIG_DIR,
+    DEFAULT_PROTON_CLIENT_VERSION,
     DEFAULT_STATE_DIR,
     PIA_CA_CERT,
 )
@@ -1451,27 +1452,93 @@ HTTP_API_ENABLED=false
     return 0
 
 
+def _named_wireguard_present(instance, netns):
+    from .instance_network import _namespace_identity
+
+    # The public name is listed by ip, but nsenter uses the private handoff.
+    namespace = Path('/run/netns') / netns
+    published = _namespace_identity(namespace)
+    if published is None or published != _namespace_identity(instance.handoff):
+        raise ValueError
+    result = run_in_netns(["ip", "-j", "-d", "link", "show"], netns, check=False)
+    if (result.returncode or _namespace_identity(instance.handoff) != published or
+            _namespace_identity(namespace) != published):
+        raise ValueError
+    links = json.loads(result.stdout)
+    if not isinstance(links, list):
+        raise ValueError
+    by_name = {link['ifname']: link for link in links}
+    if ('lo' not in by_name or len(by_name) != len(links) or
+            not all(isinstance(name, str) and name for name in by_name)):
+        raise ValueError
+    if 'mole' not in by_name:
+        return False
+    if by_name['mole']['linkinfo']['info_kind'] != 'wireguard':
+        raise ValueError
+    flags = by_name['mole']['flags']
+    if not isinstance(flags, list) or not all(isinstance(flag, str) for flag in flags):
+        raise ValueError
+    return 'UP' in flags
+
+
 def cmd_status(args):
     """Show current MOLE status"""
-    state_dir = Path(DEFAULT_STATE_DIR)
-    netns = "vpn"
+    config_path = getattr(args, 'config', DEFAULT_CONFIG_FILE)
+    alternate = str(config_path) != str(DEFAULT_CONFIG_FILE)
+    named = False
 
     print(f"MOLE v{__version__} - Status")
     print("=" * 40)
 
     if os.geteuid() != 0:
-        print("\nNote: Run with sudo for full status (sudo mole status)")
+        print("\nNote: Run with sudo for full status" + ("" if alternate else " (sudo mole status)"))
         print("      Some information may be unavailable.\n")
 
     try:
-        config = Config(getattr(args, 'config', DEFAULT_CONFIG_FILE))
-        if config.vpn_provider.lower() in ('proton', 'protonvpn') and config.proton_connection_mode == 'provisioned':
+        from .instance import Instance
+        config = Config(config_path)
+        instance = getattr(config, 'instance', None)
+        named = isinstance(instance, Instance)
+        provisioned = (
+            config.vpn_provider.lower() in ('proton', 'protonvpn')
+            and config.proton_connection_mode == 'provisioned'
+        )
+        # A standalone status query doesn't need a provider SDK or the CA
+        # used for startup. Don't silently inspect defaults for an empty file.
+        if alternate and not named:
+            provider = config.vpn_provider.lower()
+            if (provider not in ('pia', 'proton', 'protonvpn')
+                    or (provider == 'pia' and not (config.get('VPN_PROVIDER') or config.get('PIA_USER')))
+                    or not Path(config_path).exists()):
+                raise ValueError("Invalid status configuration")
+        elif named and not validate_config(config_path)[0]:
+            raise ValueError("Invalid status configuration")
+        if named or provisioned or alternate:
+            state_dir, netns = Path(config.state_dir), config.netns
+            if named and (netns == "vpn" or state_dir == Path(DEFAULT_STATE_DIR)):
+                raise ValueError("Named status requires isolated targets")
+        else:
+            state_dir, netns = Path(DEFAULT_STATE_DIR), "vpn"
+        service = 'mole@' + instance.name + '.service' if named else 'mole'
+    except (ValueError, OSError, subprocess.TimeoutExpired):
+        if alternate or named:
+            print('Configuration unavailable; verify the selected configuration.')
+            return 1
+        print('Profile state unavailable; verify configuration and private-file access.')
+        service, state_dir, netns = 'mole', Path(DEFAULT_STATE_DIR), "vpn"
+        provisioned = False
+
+    if provisioned:
+        try:
             from datetime import datetime, timezone
             from .profile_commands import inspect_config
             from .utils import read_runtime_readiness
-            state_dir, netns = Path(config.state_dir), config.netns
             metadata = inspect_config(config)
-            readiness = read_runtime_readiness(state_dir)
+            activation = metadata['activation_status']
+            readiness = (read_runtime_readiness(state_dir, strict=True) if named
+                         else read_runtime_readiness(state_dir))
+            if not isinstance(readiness, dict):
+                raise ValueError("Invalid runtime readiness")
             profile_id = readiness.get('profile_id') or metadata.get('active_profile_id')
             row = next((r for r in metadata['profiles'] if r['id'] == profile_id), {})
             expiry = readiness.get('credential_expires_at') or row.get('expires_at')
@@ -1482,35 +1549,69 @@ def cmd_status(args):
             print('Connection mode: provisioned')
             print('Profile: ' + (profile_id or 'unconfigured'))
             print('Credential: ' + (readiness.get('credential_status') or 'not_proven') + '; expiry UTC ' + expires_text)
-            print('Activation: ' + metadata['activation_status'])
-            print('Workload ready: ' + ('yes' if readiness.get('workload_ready') is True else 'no'))
-    except (ValueError, OSError):
-        print('Profile state unavailable; verify configuration and private-file access.')
+            print('Activation: ' + activation)
+            if not named:
+                print('Workload ready: ' + ('yes' if readiness.get('workload_ready') is True else 'no'))
+        except (ValueError, OSError, KeyError, TypeError):
+            print('Profile state unavailable; verify configuration and private-file access.')
+            if named or alternate:
+                return 1
 
-    result = subprocess.run(
-        ["systemctl", "is-active", "mole"],
-        capture_output=True, text=True
-    )
-    service_status = result.stdout.strip()
-    print(f"\nService: {service_status}")
+    active = False
+    try:
+        result = subprocess.run(
+            ["systemctl", "is-active", service],
+            capture_output=True, text=True, timeout=5
+        )
+        service_status = result.stdout.strip()
+        if named:
+            active = service_status in ('active', 'reloading', 'refreshing')
+            inactive = service_status in ('inactive', 'failed', 'activating', 'deactivating', 'maintenance')
+            if not ((result.returncode == 0 and active) or (result.returncode == 3 and inactive)):
+                service_status = ""
+    except (OSError, subprocess.TimeoutExpired):
+        service_status = ""
+    service_label = f" ({service})" if named else ""
+    print(f"\nService: {service_status or 'unavailable'}{service_label}")
+    if named and not service_status:
+        return 1
 
-    result = run_cmd(["ip", "netns", "list"], check=False)
-    ns_exists = netns in result.stdout
-    print(f"Namespace '{netns}': {'exists' if ns_exists else 'missing'}")
-
+    try:
+        result = run_cmd(["ip", "netns", "list"], check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        result = None
+    if result is None or (named and result.returncode != 0):
+        print(f"Namespace '{netns}': unavailable")
+        return 1
+    ns_exists = any(line.split()[0] == netns for line in result.stdout.splitlines() if line.strip())
     if not ns_exists:
+        print(f"Namespace '{netns}': missing")
+        if named:
+            print('Workload ready: no')
         return 0
 
-    result = run_in_netns(["ip", "link", "show", "mole"], netns, check=False)
-    if "Operation not permitted" in result.stderr:
+    if named:
+        try:
+            wg_up = _named_wireguard_present(instance, netns)
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
+            print(f"Namespace '{netns}': unavailable (cannot verify handoff or interfaces)")
+            return 1
+    print(f"Namespace '{netns}': exists")
+    if not named:
+        result = run_in_netns(["ip", "link", "show", "mole"], netns, check=False)
+        wg_up = result.returncode == 0
+    if not named and "Operation not permitted" in result.stderr:
         print(f"WireGuard interface: (requires sudo)")
         wg_up = False
     else:
-        wg_up = result.returncode == 0
         print(f"WireGuard interface: {'up' if wg_up else 'down'}")
 
-    if wg_up:
+    running = wg_up and (not named or active)
+    if running:
         result = run_in_netns(["wg", "show", "mole"], netns, check=False)
+        if named and result.returncode:
+            print("WireGuard state unavailable")
+            return 1
         if result.returncode == 0:
             for line in result.stdout.split('\n'):
                 if 'endpoint:' in line:
@@ -1521,12 +1622,15 @@ def cmd_status(args):
                     print(f"  Transfer: {line.split('transfer:')[1].strip()}")
 
     print(f"\nState:")
-    for name in ["hostname", "server_ip", "port"]:
+    for name in (("hostname", "server_ip") if named else ("hostname", "server_ip", "port")):
         state_file = state_dir / name
-        if state_file.exists():
-            print(f"  {name}: {state_file.read_text().strip()}")
-
-    if wg_up:
+        try:
+            if state_file.exists():
+                print(f"  {name}: {state_file.read_text().strip()}")
+        except (OSError, UnicodeError):
+            print(f"  {name}: unavailable")
+            return 1
+    if running:
         result = run_in_netns(["curl", "-s", "-m", "5", "https://ipinfo.io/ip"], netns, check=False)
         if result.returncode == 0:
             print(f"  public_ip: {result.stdout.strip()}")
@@ -1539,6 +1643,22 @@ def cmd_status(args):
         else:
             print(f"  Kill switch: disabled")
 
+    if named:
+        # The probes above can outlast a lease. Never combine evidence
+        # from another generation or profile with the state already shown.
+        try:
+            current = read_runtime_readiness(state_dir, strict=True) if running else {}
+            if not isinstance(current, dict):
+                raise ValueError
+            if any(current.get(k) != readiness.get(k)
+                   for k in ('generation', 'profile_id', 'profile_revision')):
+                current = {}
+            lease_port = current['port'] if current.get('forwarding_ready') is True else None
+        except (ValueError, OSError, KeyError, TypeError):
+            print('Runtime state unavailable; retry status.')
+            return 1
+        print(f"  port: {lease_port if lease_port is not None else 'no current lease'}")
+        print('Workload ready: ' + ('yes' if current.get('workload_ready') is True else 'no'))
     return 0
 
 
@@ -2731,10 +2851,16 @@ Examples:
         command.add_argument('--config', default=DEFAULT_CONFIG_FILE)
         if action == 'import':
             command.add_argument('--manifest', required=True)
+            command.add_argument('--from-proton', action='store_true',
+                                 help='Look up expiries during import into a user-owned store. For root-owned '
+                                      'stores run profiles proton-expiry as a non-root user, then import manually.')
         else:
             command.add_argument('--bundle', required=(action == 'activate'))
         if action == 'inspect':
             command.add_argument('--json', action='store_true')
+    proton_expiry = profile_actions.add_parser('proton-expiry', help='Read expiry without importing profiles')
+    proton_expiry.add_argument('--wireguard', action='append', required=True, metavar='PRIVATE_FILE')
+    proton_expiry.add_argument('--client-version', default=DEFAULT_PROTON_CLIENT_VERSION)
 
     # init command
     init_parser = subparsers.add_parser("init", help="Initialize MOLE")

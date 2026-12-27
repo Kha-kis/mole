@@ -1,4 +1,4 @@
-"""Explicit local profile management; never opens account or VPN connections."""
+"""Explicit profile management; never starts a VPN tunnel."""
 import json
 import os
 from pathlib import Path
@@ -15,13 +15,51 @@ _DNS_SETUP = ('Configure /etc/netns/<NETNS_NAME>/resolv.conf with usable IPv4 na
 
 
 def cmd_profiles(args):
+    from .proton_expiry import CertificateListError, EXPIRY_ERRORS
+
     try:
+        if args.profile_action == 'import' and getattr(args, 'from_proton', False) and os.geteuid() == 0:
+            print('Run mole profiles proton-expiry as a non-root user, copy expires_at and expiry_evidence '
+                  'into the private manifest, then import as root without --from-proton.')
+            return 1
+        if args.profile_action == 'proton-expiry':
+            import base64
+            import hashlib
+            from .proton_expiry import lookup_from_proton, wireguard_identity
+            from .profiles import _read, source_owner
+
+            if not 1 <= len(args.wireguard) <= 32:
+                raise ProfileError()
+            keys = [wireguard_identity(_read(Path(path), source_owner())) for path in args.wireguard]
+            expiry = lookup_from_proton(args.client_version)
+            result = []
+            for path, key in zip(args.wireguard, keys):
+                name = Path(path).name
+                try:
+                    record = expiry(key, allow_expired=True)
+                except ProfileError as error:
+                    if str(error) not in ('proton_expiry_unknown', 'proton_expiry_ambiguous'):
+                        raise
+                    result.append(dict(profile=name, status=str(error)))
+                else:
+                    expired = record['expires_at'] <= max(time.time(), record['expiry_evidence']['observed_at'])
+                    digest = hashlib.sha256(base64.b64decode(key, validate=True)).hexdigest()
+                    result.append(dict(profile=name, status='expired' if expired else 'valid',
+                                       credential_public_key_sha256=digest, expires_at=record['expires_at'],
+                                       expiry_evidence=record['expiry_evidence']))
+            print(json.dumps(result, allow_nan=False))
+            return 0 if all(row['status'] == 'valid' for row in result) else 1
         config = Config(args.config)
         if config.vpn_provider.lower() not in ('proton', 'protonvpn') or config.proton_connection_mode != 'provisioned':
             raise ProfileError()
         store = ProfileStore(Path(config.proton_profile_dir), os.geteuid())
         if args.profile_action == 'import':
-            revision = store.stage(Path(args.manifest), time.time())
+            if getattr(args, 'from_proton', False):
+                from .proton_expiry import lookup_from_proton
+                expiry = lookup_from_proton(config.proton_client_version)
+                revision = store.stage(Path(args.manifest), time.time(), resolve_expiry=expiry)
+            else:
+                revision = store.stage(Path(args.manifest), time.time())
             result = store.inspect(revision, time.time())
         elif args.profile_action == 'activate':
             try:
@@ -40,8 +78,11 @@ def cmd_profiles(args):
             result = store.inspect(args.bundle, time.time())
         print(json.dumps(result, allow_nan=False))
         return 0
-    except (ValueError, OSError):
-        print('profile_invalid')
+    except CertificateListError as error:
+        print(str(error))
+        return 1
+    except (ValueError, OSError) as error:
+        print(str(error) if isinstance(error, ProfileError) and str(error) in EXPIRY_ERRORS else 'profile_invalid')
         return 1
 
 

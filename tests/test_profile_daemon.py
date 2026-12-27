@@ -124,6 +124,10 @@ class ProfileDaemon(unittest.IsolatedAsyncioTestCase):
         loop = asyncio.get_running_loop()
         with contextlib.ExitStack() as stack:
             for target, replacement in (
+                ('mole_pkg.client_claims.RUNTIME_ROOT', self.root),
+                ('mole_pkg.client_claims.named_lock', lambda *a, **kw: contextlib.nullcontext()),
+                ('mole_pkg.client_claims.reserve', AsyncMock()),
+                ('mole_pkg.client_claims.release_after_down', lambda *a, **kw: None),
                 ('mole_pkg.mole.ValidationGate', SimulatedGate),
                 ('mole_pkg.mole.ExitValidator', SimulatedValidator),
                 ('mole_pkg.validation.validate_cgroup_root', lambda path: Path(path)),

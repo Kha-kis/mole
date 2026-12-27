@@ -1,0 +1,24 @@
+[Unit]
+Description=qBittorrent for MOLE instance %i
+After=mole@%i.service
+BindsTo=mole@%i.service
+PartOf=mole@%i.service
+
+[Service]
+Type=exec
+User=mole-qb-%i
+StateDirectory=mole-qbit-%i
+StateDirectoryMode=0700
+Environment=HOME=/var/lib/mole-qbit-%i
+NetworkNamespacePath=/run/mole-instances/%i.net
+BindReadOnlyPaths=/etc/netns/mole-i-%i/resolv.conf:/etc/resolv.conf
+BindReadOnlyPaths=/etc/mole/nsswitch-qbittorrent.conf:/etc/nsswitch.conf
+TemporaryFileSystem=/run:ro
+BindReadOnlyPaths=/run/mole-instances/%i.client:/run/mole-owner.json
+ExecStartPre=/usr/bin/test -r /etc/resolv.conf
+ExecStartPre=/usr/bin/test -r /etc/nsswitch.conf
+ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/mole-qbittorrent.py /run/mole-owner.json --profile=/var/lib/mole-qbit-%i --webui-port=8080
+NoNewPrivileges=yes
+UMask=0077
+Restart=on-failure
+RestartPreventExitStatus=78

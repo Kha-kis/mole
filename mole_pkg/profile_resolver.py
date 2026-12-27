@@ -44,14 +44,34 @@ def _local_dot_resolvers(config, servers):
     return {'127.0.0.1', getattr(config, 'veth_vpn_ip', None)}.intersection(servers)
 
 
+def require_named_resolver(info: os.stat_result) -> None:
+    """The unprivileged client must be able to read the daemon's resolver."""
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+            or stat.S_IMODE(info.st_mode) not in (0o644, 0o444)):
+        raise ValueError('named resolver must be a root-owned regular file with mode 0644 or 0444')
+
+
 def read_namespace_resolvers(config) -> List[str]:
     """Read up to three usable IPv4 nameservers without probing or writing."""
+    from .instance import Instance, trusted_path
+
     namespace = config.netns
     if namespace in ('.', '..') or not re.fullmatch(r'[A-Za-z0-9_.-]+', namespace):
         raise ValueError('invalid DNS namespace name')
     path = NETNS_CONFIG_ROOT / namespace / 'resolv.conf'
-    with open(path, 'rb', opener=lambda name, flags: os.open(name, flags | os.O_NONBLOCK)) as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+    named = isinstance(getattr(config, 'instance', None), Instance)
+    extra_flags = os.O_NONBLOCK
+    if named:
+        try:
+            trusted_path(path, regular=True)
+        except RuntimeError as exc:
+            raise ValueError('untrusted named resolver path') from exc
+        extra_flags |= os.O_NOFOLLOW
+    with open(path, 'rb', opener=lambda name, flags: os.open(name, flags | extra_flags)) as stream:
+        info = os.fstat(stream.fileno())
+        if named:
+            require_named_resolver(info)
+        elif not stat.S_ISREG(info.st_mode):
             raise ValueError('namespace resolver file is not regular')
         data = stream.read(_MAX_RESOLV_BYTES + 1)
     if len(data) > _MAX_RESOLV_BYTES or b'\0' in data:
@@ -72,7 +92,9 @@ def read_namespace_resolvers(config) -> List[str]:
         raise ValueError('loopback resolver requires the Mole DoT listener')
     if local:
         # Config.dot_port otherwise falls back to 53 for malformed settings.
-        _port(int(config.get('DOT_PORT', config.dot_port)))
+        port = _port(int(config.get('DOT_PORT', config.dot_port)))
+        if named and port != 53:
+            raise ValueError('named qBittorrent requires a local DNS listener on port 53')
     return servers
 
 
