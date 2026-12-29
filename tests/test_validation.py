@@ -77,6 +77,10 @@ class RestrictedObservation(unittest.TestCase):
             parse_observations([{'ip': '1.1.1.1'}, {'ip': '9.9.9.9'}])
         with self.assertRaises(ValueError):
             parse_observations([{'ip': '127.0.0.1'}])
+        with self.assertRaises(ValueError):
+            validate_targets([dict(targets[0], ip='224.0.0.1')])
+        with self.assertRaises(ValueError):
+            parse_observations([{'ip': '239.1.1.1'}])
 
     def test_authorizer_path_rejects_user_owned_or_symlink(self):
         import os

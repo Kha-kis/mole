@@ -1,6 +1,7 @@
 """Public-network examples only; no credentials, network access or grants."""
 import copy
 import datetime as dt
+import io
 import json
 from pathlib import Path
 import runpy
@@ -80,6 +81,55 @@ class ExitApproval(unittest.TestCase):
         for address in (IP, '1.1.1.2'):
             request = dict(self.request, exit_ip=address, observations={h: address for h in BOTH})
             self.assertTrue(self.evaluate(request)['allowed'])
+
+    def test_binding_command_uses_exact_named_or_standalone_config(self):
+        from mole_pkg.instance import ALLOCATION_POOLS, CONFIG_ROOT
+        peer = SimpleNamespace(public_key=KEY, endpoint_ip=self.candidate['entry_ip'], endpoint_port=51820)
+        record = SimpleNamespace(id='first', country='NL', hostname='host.example.com',
+                                 server_name='NL#1', profile=peer, sha256='3'*64,
+                                 credential_public_key=OTHER_KEY, expires_at=self.candidate['expires_at'])
+        bundle = SimpleNamespace(profiles=[record], revision='2'*32)
+        bindings = []
+        for name in ('', 'alpha', 'beta'):
+            config = str(CONFIG_ROOT / name / 'config') if name else '/example/config'
+            fields = dict(VPN_PROVIDER='proton', PROTON_CONNECTION_MODE='provisioned',
+                          PROTON_EXIT_OBSERVATIONS='2')
+            if name:
+                fields['VETH_SUBNET'] = str(next(ALLOCATION_POOLS[0].subnets(new_prefix=30)))
+            with patch('mole_pkg.config.load_config', return_value=fields), \
+                    patch.object(self.helper, 'ProfileStore') as store, \
+                    patch.object(self.helper, 'load_bundle', return_value=bundle), \
+                    patch.object(self.helper.os, 'geteuid', return_value=0), \
+                    patch.object(self.helper.sys, 'argv', ['entry', '--binding', config]), \
+                    patch.object(self.helper.sys, 'stdout', new_callable=io.StringIO) as stdout:
+                store.return_value._current_record.return_value = dict(revision=bundle.revision,
+                                                                       profile_id=record.id)
+                self.assertEqual(self.helper.main('/example/entry'), 0)
+                output = json.loads(stdout.getvalue())
+                self.assertEqual(output, self.helper.binding_for_profile(config, bundle.revision, record.id))
+                self.assertEqual(output['approved_asns'], [])
+                self.assertEqual(output['candidate_digest'], self.policy['candidate_digest'])
+                self.assertNotIn(KEY, stdout.getvalue())
+                self.assertNotIn(OTHER_KEY, stdout.getvalue())
+                bindings.append(output['config_digest'])
+        self.assertEqual(len(set(bindings)), 3)
+
+    def test_policy_change_during_lookup_cannot_authorize(self):
+        raw = json.dumps(self.policy).encode()
+        for changed in (False, True):
+            stream = io.BytesIO(json.dumps(self.request).encode()+b'\n')
+            with patch.object(self.helper, '_read', side_effect=[raw, raw+b' ' if changed else raw]), \
+                    patch.object(self.helper, 'lookup', return_value=route()), \
+                    patch.object(self.helper.os, 'geteuid', return_value=0), \
+                    patch.object(self.helper.sys, 'argv', ['entry']), \
+                    patch.object(self.helper.sys, 'stdin', SimpleNamespace(buffer=stream)), \
+                    patch.object(self.helper.sys, 'stdout', new_callable=io.StringIO) as stdout:
+                self.assertEqual(self.helper.main('/example/entry'), 0)
+                output = json.loads(stdout.getvalue())
+                if changed:
+                    self.assertEqual(output, {'error':'policy_invalid'})
+                else:
+                    self.assertTrue(output['allowed'])
 
     def test_route_validity_must_cover_fence_and_bound_evidence(self):
         answer = dict(route(), expiry=stamp(102))

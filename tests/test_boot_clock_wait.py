@@ -134,6 +134,23 @@ class BootClockWait(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(RuntimeError):
                 await daemon._validated_transport_evidence(attempt)
 
+    async def test_failed_teardown_does_not_replace_cancellation(self):
+        for error in (RuntimeError('sensitive'), asyncio.TimeoutError(), asyncio.CancelledError()):
+            daemon = object.__new__(Mole)
+            daemon.config = self.c
+            daemon.provider = self.provider
+            daemon.shutdown_event = asyncio.Event()
+            daemon._profile_blocked = False
+            daemon._cleanup = AsyncMock(side_effect=error)
+            cancelled = asyncio.CancelledError()
+            self.provider.wait_for_boot_clock = AsyncMock(side_effect=cancelled)
+            with patch('mole_pkg.mole.owner_for', return_value=None), \
+                    patch('mole_pkg.mole.log.warning') as log, self.assertRaises(asyncio.CancelledError) as caught:
+                await daemon._serve(None, AsyncMock(), 'root', None, None)
+            self.assertIs(caught.exception, cancelled)
+            log.assert_called_once()
+            self.assertNotIn('sensitive', str(log.call_args))
+
     async def test_delayed_clock_then_rotation_and_revoke_through_daemon(self):
         # Real candidate, daemon, policy and evidence parser; no filesystem/network grants.
         self.c._data.update(TORRENT_CLIENT='none', PROTON_SERVER='NL#1', PORT_FORWARD='false')

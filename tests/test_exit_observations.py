@@ -34,7 +34,9 @@ class ObserverTests(unittest.TestCase):
             else:
                 reply.status = outcome if isinstance(outcome, int) else 200
                 reply.read.return_value = outcome
-                reply.getheader.return_value = second_length if clients else None
+                length = second_length if clients and second_length is not None else (
+                    str(len(outcome)) if isinstance(outcome, bytes) else None)
+                reply.getheader.side_effect = {'Content-Length':length}.get
             clients.append(client)
         with patch.object(worker, 'BoundHTTPS', side_effect=clients), \
                 patch.object(worker.os, 'geteuid', return_value=65534), \
@@ -58,6 +60,19 @@ class ObserverTests(unittest.TestCase):
             with self.assertRaises(worker.ObservationFailure):
                 self.observe(body, b'1.1.1.1')
         self.assertEqual(self.observe(b'{"ip":"1.1.1.1"}', b'1.1.1.1', second_length='7'), BOTH)
+
+    def test_close_delimited_or_ambiguous_framing_cannot_prove_an_exit(self):
+        body = b'1.1.1.1'
+        for length, transfer, valid in ((None, None, False), ('7', 'chunked', False),
+                                        (None, 'gzip', False), (None, 'chunked', True)):
+            response = Mock(chunked=transfer=='chunked')
+            response.read.return_value = body
+            response.getheader.side_effect = {'Content-Length':length, 'Transfer-Encoding':transfer}.get
+            if valid:
+                self.assertEqual(worker.read_body(response), body)
+            else:
+                with self.assertRaises(ValueError):
+                    worker.read_body(response)
 
     def test_required_both_cannot_downgrade(self):
         for missing in (TimeoutError(), ConnectionRefusedError(), 429, 503):

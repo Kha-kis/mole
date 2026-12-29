@@ -236,16 +236,23 @@ class Mole:
         # The clock wait must not consume a validation or activation deadline.
         # prepare_recovery checks sync again before writing a new boot anchor.
         if self._profile_mode:
+            cancellation = None
             try:
                 await self.provider.wait_for_boot_clock(self.shutdown_event)
-            except asyncio.CancelledError:
+            except asyncio.CancelledError as error:
+                cancellation = error
                 self.shutdown_event.set()
                 raise
             finally:
                 if self.shutdown_event.is_set():
                     from .validation import _finish_cleanup
                     teardown = asyncio.create_task(asyncio.wait_for(self._cleanup(), timeout=45))
-                    await _finish_cleanup(teardown)
+                    try:
+                        await _finish_cleanup(teardown)
+                    except (Exception, asyncio.CancelledError):
+                        if cancellation is None:
+                            raise
+                        log.warning('Profile startup cleanup failed during cancellation')
             if self.shutdown_event.is_set():
                 return
 

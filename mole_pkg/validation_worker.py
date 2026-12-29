@@ -141,8 +141,12 @@ def _observer_remaining(connection, deadline):
 def read_body(response):
     # HTTPResponse.read(n) can return a short body without raising IncompleteRead.
     length = response.getheader('Content-Length')
+    encoding = response.getheader('Transfer-Encoding')
     data = response.read(LIMIT + 1)
-    if len(data) > LIMIT or (length is not None and length != str(len(data))):
+    framed = (encoding is None and length == str(len(data))) or (
+        length is None and isinstance(encoding, str) and encoding.lower() == 'chunked'
+        and response.chunked is True)
+    if not framed or len(data) > LIMIT:
         raise ValueError('invalid response length')
     return data
 
