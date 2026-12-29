@@ -510,7 +510,7 @@ class LivePreflight(unittest.TestCase):
                     with self.assertRaises(StagingReached):
                         self.supervisor(soak=soak)
                     self.assertEqual([c.args[:2] for c in sockets.getaddrinfo.call_args_list],
-                                     [('api.ipify.org', 443), ('ifconfig.co', 443)])
+                                     [('api.ipify.org', 443), ('checkip.amazonaws.com', 443)])
 
     def test_named_rechecks_expiry_immediately_before_launch(self):
         def slow_setup(*args, **kwargs):

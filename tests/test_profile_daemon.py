@@ -105,7 +105,8 @@ class ProfileDaemon(unittest.IsolatedAsyncioTestCase):
             replies = dict(peers=candidate['public_key'],
                 endpoints=candidate['public_key'] + '\t' + candidate['entry_ip'] + ':51820',
                 fwmark='0xca6c',
-                **{'latest-handshakes': candidate['public_key'] + '\t' + str(int(time.time()))})
+                **{'latest-handshakes': candidate['public_key'] + '\t' + str(int(time.time())),
+                   'public-key': candidate['credential_public_key']})
             result.stdout = replies[command[3]]
             return result
         raise AssertionError('unexpected simulated namespace command')

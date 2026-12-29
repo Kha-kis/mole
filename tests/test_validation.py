@@ -77,6 +77,10 @@ class RestrictedObservation(unittest.TestCase):
             parse_observations([{'ip': '1.1.1.1'}, {'ip': '9.9.9.9'}])
         with self.assertRaises(ValueError):
             parse_observations([{'ip': '127.0.0.1'}])
+        with self.assertRaises(ValueError):
+            validate_targets([dict(targets[0], ip='224.0.0.1')])
+        with self.assertRaises(ValueError):
+            parse_observations([{'ip': '239.1.1.1'}])
 
     def test_authorizer_path_rejects_user_owned_or_symlink(self):
         import os
@@ -145,7 +149,7 @@ class OwnedValidatorTests(unittest.IsolatedAsyncioTestCase):
         import asyncio
         from unittest.mock import AsyncMock, Mock
         from mole_pkg.validation import ExitValidator
-        validator = ExitValidator(Mock(), Mock())
+        validator = ExitValidator({}, Mock())
         validator.observe = AsyncMock(return_value='1.1.1.1')
         async def blocked_transport(value):
             await asyncio.sleep(30)
@@ -188,7 +192,7 @@ class OwnedValidatorTests(unittest.IsolatedAsyncioTestCase):
     async def test_transport_failure_has_fixed_stage_without_inner_message(self):
         from unittest.mock import AsyncMock, Mock
         from mole_pkg.validation import ExitValidator
-        validator = ExitValidator(Mock(), Mock())
+        validator = ExitValidator({}, Mock())
         validator.observe = AsyncMock(return_value='1.1.1.1')
         transport = AsyncMock(side_effect=RuntimeError('secret-handshake-detail'))
         value = attempt()

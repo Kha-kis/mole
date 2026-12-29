@@ -26,6 +26,7 @@ class ObservationFailures(unittest.TestCase):
                 response = connection.getresponse.return_value
                 response.status = 200
                 response.read.return_value = outcome
+                response.getheader.side_effect = {'Content-Length': str(len(outcome))}.get
             connections.append(connection)
         with patch.object(worker, 'BoundHTTPS', side_effect=connections), \
                 patch.object(worker.os, 'geteuid', return_value=65534), \
@@ -43,7 +44,7 @@ class ObservationFailures(unittest.TestCase):
             self.assertNotIn('private-', str(caught.exception))
 
     def test_one_transient_adapter_failure_still_accepts_the_other(self):
-        self.assertEqual(self.observe([TimeoutError(), b'{"ip":"1.1.1.1"}']), '1.1.1.1')
+        self.assertEqual(self.observe([TimeoutError(), b'1.1.1.1\n']), '1.1.1.1')
 
     def test_two_socket_timeouts_leave_room_for_typed_reply_before_parent_timeout(self):
         clock = [0.0]
@@ -123,20 +124,20 @@ class ObservationFailures(unittest.TestCase):
 
     def test_tls_failure_is_terminal_not_a_transient_or_other_adapter_fallback(self):
         with self.assertRaises(ValueError) as caught:
-            self.observe([ssl.SSLCertVerificationError('private-certificate'), b'{"ip":"1.1.1.1"}'])
+            self.observe([ssl.SSLCertVerificationError('private-certificate'), b'1.1.1.1'])
         self.assertEqual(getattr(caught.exception, 'reason', None), 'tls_failed')
         self.assertNotIn('private-', str(caught.exception))
 
     def test_malformed_oversized_private_and_non_object_replies_are_terminal(self):
         for data in (b'private-invalid-json', b'[]', b'{"ip":"127.0.0.1"}', b'x' * (worker.LIMIT+1)):
             with self.subTest(size=len(data)), self.assertRaises(ValueError) as caught:
-                self.observe([data, b'{"ip":"1.1.1.1"}'])
+                self.observe([data, b'1.1.1.1'])
             self.assertEqual(getattr(caught.exception, 'reason', None), 'response_invalid')
             self.assertNotIn('private-', str(caught.exception))
 
     def test_conflicting_successes_are_terminal(self):
         with self.assertRaises(ValueError) as caught:
-            self.observe([b'{"ip":"1.1.1.1"}', b'{"ip":"9.9.9.9"}'])
+            self.observe([b'{"ip":"1.1.1.1"}', b'9.9.9.9'])
         self.assertEqual(getattr(caught.exception, 'reason', None), 'conflicting_exits')
 
     def test_permission_failure_is_not_retried_as_a_network_failure(self):

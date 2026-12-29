@@ -482,8 +482,12 @@ Expired
 credentials never qualify workload access, even if the encrypted interface
 remains present. Warnings occur at 30/14/7/1 days; unknown expiry is rejected.
 Monotonic credential bounds persist across process restarts. After a host reboot,
-import and runtime require a positive local UTC synchronization check before reanchoring;
-otherwise it stays blocked. V1 does not accept editing an existing credential's
+import and runtime require a positive local UTC synchronization check before reanchoring.
+On first startup with a new boot identity the daemon waits behind quarantine
+for up to `PROTON_BOOT_CLOCK_WAIT_SECONDS` (default 35, range 0-45). The
+ordinary provider sync check still runs, even if the wait expires or is disabled.
+It does not adjust the system clock or extend an activation deadline.
+V1 does not accept editing an existing credential's
 expiry in either direction: import a new provider-issued credential for a changed
 lifetime. `mole status --config PATH` shows profile and activation state even if
 the namespace or HTTP API is unavailable.
@@ -1030,6 +1034,32 @@ grant limit permission to 90 seconds; new observation starts every 30 seconds.
 Controller death cannot make permission indefinite. Existing sockets and root or
 unprivileged workloads receive no identity exemption. IPv6 remains denied.
 Trusted host administrators are outside this isolation boundary.
+
+### Verified exit changes
+
+The external validator decides whether a new exit IP is acceptable. An
+upgrade never converts a fixed-IP policy into an approved-network policy.
+Keep the fixed pin if an address change must require manual review.
+
+The two fixed HTTPS observers are `api.ipify.org` (JSON) and
+`checkip.amazonaws.com` (plain IPv4). Update egress allowlists if needed.
+The default `PROTON_EXIT_OBSERVATIONS=1` keeps the existing validator
+messages and tolerates a single transient failure. Conflicting successful
+answers and TLS validation errors are always rejected. Set the value to
+`2` to require distinct destinations and matching answers from **both**.
+The validator must then advertise `exit_observations_v1`; older validators
+cannot silently fall back. Observer outages can interrupt traffic in this mode.
+
+An [optional, separately installed reference validator](examples/validators/README.md)
+supports a rotating public address on one explicitly approved provisioned
+profile. It makes a fresh RIPEstat routing query each round and requires a
+single approved origin ASN. Mole checks the installed client public key as
+well as the peer and endpoint. This does not authorize other peers or update
+trackers. See the [wire contract](specs/004-verified-exit-recovery/contracts/validation.md).
+For all deployments, verify `workload_ready`, DNS, forwarded port and client
+readiness separately; a running service is not a successful authorization.
+
+### Discovery and status
 
 Discovery fallback is limited to typed transient control-plane failures and
 previously verified account/session/certificate scope. Both catalogue and

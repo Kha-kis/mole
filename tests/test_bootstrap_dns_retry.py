@@ -16,7 +16,7 @@ from mole_pkg import validation_worker
 outcome = sys.argv[1]
 sys.argv[1:] = ['resolve']
 def resolve(*args):
-    if outcome == 'hang' or (outcome == 'invalid-then-hang' and args[0] == 'ifconfig.co'):
+    if outcome == 'hang' or (outcome == 'invalid-then-hang' and args[0] == 'checkip.amazonaws.com'):
         time.sleep(30)
     if outcome == 'temporary':
         raise socket.gaierror(socket.EAI_AGAIN, 'fixture interrupted DNS')
@@ -32,7 +32,7 @@ with patch.object(socket, 'getaddrinfo', side_effect=resolve):
 class BootstrapDNSRetry(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.gate = SimpleNamespace(deadline=0)
-        self.validator = validation.ExitValidator(Mock(), self.gate)
+        self.validator = validation.ExitValidator({}, self.gate)
         self.validator._create_cgroup = Mock(side_effect=RuntimeError('stop before network'))
         self.bounded = validation.bounded_json_command
         self.calls = []

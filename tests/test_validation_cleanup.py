@@ -16,7 +16,7 @@ class CancelledProbeCleanup(unittest.IsolatedAsyncioTestCase):
         gate = Mock()
         gate.remove_probe = AsyncMock()
         targets = [dict(host='api.ipify.org', path='/?format=json', ip='1.1.1.1')]
-        validator = ExitValidator(Mock(netns='isolated'), gate,
+        validator = ExitValidator(Mock(netns='isolated', get={}.get), gate,
                                   _resolve_targets=AsyncMock(return_value=targets))
         group = Mock()
         validator._create_cgroup = Mock(return_value=group)

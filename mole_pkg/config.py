@@ -21,6 +21,13 @@ from .constants import (
 from .instance import CONFIG_ROOT, configure_instance, read_private
 
 
+def exit_observation_count(config) -> int:
+    value = config.get('PROTON_EXIT_OBSERVATIONS', '1')
+    if value not in ('1', '2'):
+        raise ValueError('PROTON_EXIT_OBSERVATIONS must be 1 or 2')
+    return int(value)
+
+
 def validate_proton_client_version(value: str) -> str:
     """Only a plain numeric release may enter the fixed provider identity."""
     if not isinstance(value, str) or not re.fullmatch(r'[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}', value):
@@ -117,13 +124,21 @@ class Config:
     def proton_recovery_cycle_timeout(self) -> int:
         return self._bounded_int('PROTON_RECOVERY_CYCLE_TIMEOUT', 300, 120, 600)
 
+    @property
+    def proton_boot_clock_wait_seconds(self) -> int:
+        return self._bounded_int('PROTON_BOOT_CLOCK_WAIT_SECONDS', 35, 0, 45)
+
     def validate_proton_recovery(self):
+        observations = exit_observation_count(self)
         self.proton_discovery_max_age
         self.proton_recovery_cycle_timeout
         profile = self.vpn_provider.lower() in ('proton', 'protonvpn') and self.proton_connection_mode == 'provisioned'
         if profile:
             self.proton_profile_dir
+            self.proton_boot_clock_wait_seconds
         if not profile and self.proton_recovery_mode == 'legacy':
+            if observations == 2:
+                raise ValueError('Two exit observations require validated Proton recovery')
             return
         if self.vpn_provider.lower() not in ('proton', 'protonvpn') or (not profile and not self.proton_failover_enabled):
             raise ValueError('Validated recovery requires Proton and explicit approved-list failover')

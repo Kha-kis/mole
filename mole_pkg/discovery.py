@@ -25,7 +25,7 @@ def public_ipv4(value):
     if not isinstance(value, str):
         raise ValueError('invalid public IPv4')
     address = ipaddress.ip_address(value)
-    if address.version != 4 or not address.is_global or str(address) != value:
+    if address.version != 4 or not address.is_global or address.is_multicast or str(address) != value:
         raise ValueError('invalid public IPv4')
     return value
 

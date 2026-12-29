@@ -1,0 +1,35 @@
+#!/usr/bin/python3 -IB
+"""Install beside the root-owned mole_pkg directory, once per policy."""
+from pathlib import Path
+import stat
+import sys
+
+
+def trusted_package(root):
+    """Check the import tree before importing anything from the installation."""
+    package = root / 'mole_pkg'
+    try:
+        for directory in (*root.parents, root, package):
+            info = directory.lstat()
+            if info.st_uid != 0 or info.st_mode & 0o022 or not stat.S_ISDIR(info.st_mode):
+                return False
+        if not stat.S_ISREG((package / '__init__.py').lstat().st_mode):
+            return False
+        for path in package.rglob('*'):
+            info = path.lstat()
+            if (info.st_uid != 0 or info.st_mode & 0o022 or
+                    not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode))):
+                return False
+    except OSError:
+        return False
+    return True
+
+
+if __name__ == '__main__':
+    entry = Path(__file__).resolve()
+    if not trusted_package(entry.parent):
+        raise SystemExit('Untrusted Mole installation')
+    sys.path.insert(0, str(entry.parent))
+    from mole_pkg.provisioned_exit import main
+
+    raise SystemExit(main(entry))
