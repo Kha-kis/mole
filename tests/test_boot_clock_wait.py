@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from mole_pkg.mole import Mole
+from mole_pkg.profiles import ProfileError
 from mole_pkg import provisioned_exit as helper, validation
 from mole_pkg.providers.proton_profiles import ProvisionedProtonProvider
 from mole_pkg.utils import VPNState
@@ -85,6 +86,53 @@ class BootClockWait(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await p.get_server())
         self.assertEqual(p.state.recovery_reason, 'profile_clock_invalid')
         p.store._clock.assert_not_called()
+
+    async def test_invalid_clock_record_defers_to_fail_closed_recovery(self):
+        p = self.provider
+        p._current = Mock(return_value=dict(revision='e'*32))
+        p._lease_command = AsyncMock()
+        for error in (ProfileError(), PermissionError(), ValueError()):
+            p.store._clock_sync_target.side_effect = error
+            await p.wait_for_boot_clock(self.stop)
+            self.assertFalse(await p.prepare_recovery())
+            self.assertFalse(await p.get_server())
+        p._lease_command.assert_not_awaited()
+        p.store._clock.assert_not_called()
+
+    async def test_cancelled_wait_finishes_teardown_before_propagating(self):
+        for instance in (None, object()):
+            daemon = object.__new__(Mole)
+            daemon.config = self.c
+            daemon.provider = self.provider
+            daemon.shutdown_event = asyncio.Event()
+            daemon._profile_blocked = False
+            daemon._cleanup = AsyncMock()
+            self.provider.wait_for_boot_clock = AsyncMock(side_effect=asyncio.CancelledError)
+            with patch('mole_pkg.mole.owner_for', return_value=None), \
+                    patch('mole_pkg.mole.notify_network_ready'), self.assertRaises(asyncio.CancelledError):
+                await daemon._serve(instance, AsyncMock(), 'root', None, None)
+            daemon._cleanup.assert_awaited_once()
+            self.assertTrue(daemon.shutdown_event.is_set())
+
+    async def test_wrong_installed_local_key_prevents_transport_evidence(self):
+        daemon = object.__new__(Mole)
+        daemon.state = SimpleNamespace(generation=3)
+        daemon._attempt_wall = time.time()-2
+        daemon.config = self.c
+        candidate = dict(source='provisioned', public_key=KEY, credential_public_key=OTHER_KEY,
+                         entry_ip='9.9.9.9')
+        attempt = daemon._validation_attempt = SimpleNamespace(candidate=candidate,
+                              generation=3, process_identity='owner')
+        outputs = {'peers': KEY, 'public-key': OTHER_KEY, 'endpoints': KEY+'\t9.9.9.9:51820',
+                   'fwmark': '0xca6c', 'latest-handshakes': KEY+'\t'+str(int(time.time()))}
+        async def command(argv, ns, timeout):
+            return SimpleNamespace(returncode=0, stdout=outputs[argv[-1]])
+        with patch('mole_pkg.mole.async_run_in_netns', new=command), \
+                patch('mole_pkg.mole._process_identity', return_value='owner'):
+            await daemon._validated_transport_evidence(attempt)
+            outputs['public-key'] = KEY
+            with self.assertRaises(RuntimeError):
+                await daemon._validated_transport_evidence(attempt)
 
     async def test_delayed_clock_then_rotation_and_revoke_through_daemon(self):
         # Real candidate, daemon, policy and evidence parser; no filesystem/network grants.

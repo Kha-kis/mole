@@ -2,7 +2,11 @@
 import copy
 import datetime as dt
 import json
+from pathlib import Path
+import runpy
+import stat
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -16,11 +20,34 @@ def stamp(delta):
 
 
 def route():
-    return dict(status='ok', status_code=200, data_call_name='network-info',
-                time=stamp(-1), expiry=stamp(10), data=dict(prefix='1.1.1.0/24', asns=['64496']))
+    return dict(status='ok', status_code=200, data_call_name='prefix-overview',
+                time=stamp(-1), expiry=stamp(240), cached=False,
+                data=dict(resource='1.1.1.0/24', type='prefix', announced=True, num_filtered_out=0,
+                          query_time=stamp(-3600), asns=[{'asn':64496}]))
 
 
 class ExitApproval(unittest.TestCase):
+    def test_wrapper_rejects_untrusted_import_tree_before_loading(self):
+        path = Path(__file__).resolve().parents[1] / 'examples/validators/mole-provisioned-exit'
+        trusted = runpy.run_path(str(path))['trusted_package']
+        directory = Path('/example')
+        package = directory / 'mole_pkg'
+        init = package / '__init__.py'
+        nested = package / 'providers'
+        source = nested / 'proton_profiles.py'
+        for uid, mode, expected in ((0, stat.S_IFREG | 0o644, True),
+                                    (10, stat.S_IFREG | 0o644, False),
+                                    (0, stat.S_IFREG | 0o664, False),
+                                    (0, stat.S_IFLNK | 0o777, False)):
+            def metadata(p):
+                if p == source:
+                    return SimpleNamespace(st_uid=uid, st_mode=mode)
+                return SimpleNamespace(st_uid=0, st_mode=stat.S_IFREG | 0o644 if p == init
+                                       else stat.S_IFDIR | 0o755)
+            with patch.object(Path, 'lstat', new=metadata), \
+                    patch.object(Path, 'rglob', return_value=[init, nested, source]):
+                self.assertEqual(trusted(directory), expected)
+
     def setUp(self):
         from mole_pkg import provisioned_exit as helper
         self.helper = helper
@@ -54,6 +81,38 @@ class ExitApproval(unittest.TestCase):
             request = dict(self.request, exit_ip=address, observations={h: address for h in BOTH})
             self.assertTrue(self.evaluate(request)['allowed'])
 
+    def test_route_validity_must_cover_fence_and_bound_evidence(self):
+        answer = dict(route(), expiry=stamp(102))
+        with patch.object(self.helper, 'lookup', return_value=answer):
+            result = self.helper.authorize(self.request, self.policy)
+        self.assertEqual(result['expires_wall'], self.helper._timestamp(answer['expiry']))
+        with self.assertRaises(ValueError):
+            self.evaluate(reply=dict(route(), expiry=stamp(10)))
+
+    def test_only_short_lived_valid_cached_routes_can_be_refreshed_once(self):
+        short = dict(route(), expiry=stamp(19), cached=True)
+        for second in [short, route()]:
+            with patch.object(self.helper, 'lookup', side_effect=[short, second]) as lookups:
+                result = self.helper.respond(self.request, self.policy)
+                self.assertEqual(result.get('allowed', False), second is not short)
+                self.assertEqual(lookups.call_count, 2)
+                lookups.assert_called_with(IP, refresh=True)
+        bad = dict(short, data=dict(short['data'], asns=[{'asn':64497}]))
+        with patch.object(self.helper, 'lookup', return_value=bad) as lookups:
+            self.assertFalse(self.helper.respond(self.request, self.policy).get('allowed'))
+            lookups.assert_called_once_with(IP)
+
+    def test_credential_validity_must_bound_evidence(self):
+        request = dict(self.request, attempt=dict(self.request['attempt'],
+                       credential_deadline=time.monotonic()+97))
+        with patch.object(self.helper, 'lookup', return_value=dict(route(), expiry=stamp(240))):
+            result = self.helper.authorize(request, self.policy)
+        self.assertLessEqual(result['expires_wall']-result['observed_wall'], 97)
+        request['attempt']['credential_deadline'] = time.monotonic()+5
+        with patch.object(self.helper, 'lookup', return_value=dict(route(), expiry=stamp(240))), \
+                self.assertRaises(ValueError):
+            self.helper.authorize(request, self.policy)
+
     def test_wrong_credential_candidate_or_policy_rejected_before_lookup(self):
         bad = [dict(self.request, **{k: v}) for k, v in (
             ('observations', {}), ('exit_ip', '1.1.1.2'), ('round_id', 'invalid'),
@@ -82,32 +141,52 @@ class ExitApproval(unittest.TestCase):
     def test_wrong_or_multiple_origins_never_authorize(self):
         for values in (['64497'], ['64496', '64497'], ['64496', '64496'], [], [False], [64496.0]):
             answer = route()
-            answer['data']['asns'] = values
+            answer['data']['asns'] = [dict(asn=v) for v in values]
             with self.assertRaises(ValueError):
                 self.evaluate(reply=answer)
         with self.assertRaises(AuthorizationDenied):
-            self.evaluate(reply=dict(route(), data={'prefix':'1.1.1.0/24', 'asns':['64497']}))
+            self.evaluate(reply=dict(route(), data=dict(route()['data'], asns=[{'asn':64497}])))
 
     def test_stale_or_unrelated_response_rejected(self):
         for change in ({'status':'error'}, {'status_code':429}, {'data_call_name':'other'},
-                       {'time':stamp(-80)}, {'time':stamp(60)}, {'expiry':stamp(-1)},
-                       {'data':dict(prefix='0.0.0.0/0', asns=['64496'])},
-                       {'data':dict(prefix='8.8.8.0/24', asns=['64496'])}):
+                       {'time':stamp(-80)}, {'time':stamp(60)}, {'expiry':stamp(-1)}):
             with self.assertRaises(ValueError):
                 self.evaluate(reply=dict(route(), **change))
+        for change in ({'resource':'0.0.0.0/0'}, {'resource':'8.8.8.0/24'}, {'resource':16843009},
+                       {'announced':False}, {'num_filtered_out':1}, {'type':'asn'},
+                       {'query_time':stamp(-86400)}, {'query_time':stamp(600)}):
+            with self.assertRaises(ValueError):
+                self.evaluate(reply=dict(route(), data=dict(route()['data'], **change)))
 
     def test_no_stale_fallback_and_no_raw_errors(self):
         with patch.object(self.helper, 'lookup', side_effect=TimeoutError('private-detail')) as lookup:
             response = self.helper.respond(self.request, self.policy)
         self.assertEqual(response, {'error':'route_unavailable'})
-        lookup.assert_called_once_with(IP)
+        self.assertEqual(lookup.call_count, 2)
         self.assertNotIn('private-detail', json.dumps(response))
+
+    def test_timeout_and_short_cache_share_one_retry(self):
+        with patch.object(self.helper, 'lookup', side_effect=[TimeoutError(), route()]) as lookup:
+            self.assertTrue(self.helper.authorize(self.request, self.policy)['allowed'])
+            self.assertEqual(lookup.call_count, 2)
+        short = dict(route(), expiry=stamp(19), cached=True)
+        for outcomes in ([short, TimeoutError()], [TimeoutError(), short]):
+            with patch.object(self.helper, 'lookup', side_effect=outcomes) as lookup:
+                self.assertIn('error', self.helper.respond(self.request, self.policy))
+                self.assertEqual(lookup.call_count, 2)
+
+    def test_invalid_response_or_tls_error_never_retried(self):
+        for failure in (self.helper.ssl.SSLError(), ValueError(), self.helper.RouteError('route_unavailable')):
+            with patch.object(self.helper, 'lookup', side_effect=failure) as lookup:
+                self.assertIn('error', self.helper.respond(self.request, self.policy))
+                lookup.assert_called_once_with(IP)
 
     def test_no_redirect_or_unbounded_response(self):
         for status, body in [(301, b''), (200, b'x'*65537)]:
             with patch.object(self.helper.http.client, 'HTTPSConnection') as http:
                 client = http.return_value
                 client.getresponse.return_value.status = status
+                client.getresponse.return_value.getheader.return_value = None
                 client.getresponse.return_value.read.return_value = body
                 with self.assertRaises(ValueError):
                     self.helper.lookup(IP)

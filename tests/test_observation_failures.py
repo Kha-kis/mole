@@ -26,6 +26,7 @@ class ObservationFailures(unittest.TestCase):
                 response = connection.getresponse.return_value
                 response.status = 200
                 response.read.return_value = outcome
+                response.getheader.return_value = None
             connections.append(connection)
         with patch.object(worker, 'BoundHTTPS', side_effect=connections), \
                 patch.object(worker.os, 'geteuid', return_value=65534), \

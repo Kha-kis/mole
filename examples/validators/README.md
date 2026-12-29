@@ -6,20 +6,33 @@ or reimporting the bundle requires a new approval. This example is not a
 failover-pool validator. Do not use it to approve a pool of profiles.
 
 Every round sends two HTTPS observations through the VPN and asks
-[RIPEstat Network Info](https://stat.ripe.net/docs/data-api/api-endpoints/network-info)
+[RIPEstat Prefix Overview](https://stat.ripe.net/docs/data-api/api-endpoints/prefix-overview)
 from the host about the observed IPv4 address. That discloses the host's
 source and queried address to RIPEstat. Budget about 2,880 lookups per
-day per continuously active instance, plus retries. Review the providers'
-usage policies before deploying. A fresh reply describes the route seen
+day per continuously active instance, plus retries. RIPEstat
+[asks regular users above 1,000 calls/day to register](https://stat.ripe.net/docs/data-api/ripestat-data-api).
+Check provider policies before deploying. A fresh reply describes the route seen
 by that service; it does not prove ownership or tracker authorization.
 Outages or rate limits may interrupt traffic. Use an existing external
 policy if these dependencies or disclosures are unsuitable.
+
+The lookup uses the latest available routing snapshot, not a live BGP feed.
+The response must be current (at most 30 seconds old), the snapshot at most
+16 hours old, and the announced prefix must contain the observed IP with
+a single origin and no filtered entries. The approval expires by the
+earliest of response expiry, snapshot age limit, profile expiry, credential
+deadline and 120 seconds. Less than 90 seconds of coverage is rejected.
+Only a timeout or an otherwise authorized, short-lived cached response
+permits one more query, within the unchanged validation deadline. No stale
+authorization is reused.
 
 ## Setup
 
 1. Install Mole v0.10.0 or later. Keep the previous validator and config
    available for rollback. Use a separate root-owned entry per instance.
-   From the source tree, as root:
+   Use the packaged installer or ensure all imported modules, their directories
+   and the wrapper are root-owned and not group- or world-writable. The
+   validator refuses symlinks in the package tree. From the source tree, as root:
 
    ```sh
    install -o root -g root -m 0755 examples/validators/mole-provisioned-exit /usr/local/lib/mole/alpha-exit

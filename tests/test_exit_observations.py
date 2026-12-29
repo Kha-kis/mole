@@ -24,7 +24,7 @@ def config(required='2'):
 
 
 class ObserverTests(unittest.TestCase):
-    def observe(self, first, second, required=2):
+    def observe(self, first, second, required=2, *, second_length=None):
         clients = []
         for outcome in (first, second):
             client = Mock()
@@ -34,6 +34,7 @@ class ObserverTests(unittest.TestCase):
             else:
                 reply.status = outcome if isinstance(outcome, int) else 200
                 reply.read.return_value = outcome
+                reply.getheader.return_value = second_length if clients else None
             clients.append(client)
         with patch.object(worker, 'BoundHTTPS', side_effect=clients), \
                 patch.object(worker.os, 'geteuid', return_value=65534), \
@@ -48,6 +49,15 @@ class ObserverTests(unittest.TestCase):
     def test_single_success_is_still_allowed_by_default(self):
         self.assertEqual(self.observe(TimeoutError(), b'1.1.1.1\n', 1), IP)
         self.assertEqual(self.observe(b'{"ip":"1.1.1.1"}', 503, 1), IP)
+
+    def test_incomplete_or_ambiguous_bodies_are_terminal(self):
+        for length in ('8', '7, 7', '-1', 'no'):
+            with self.subTest(length=length), self.assertRaises(worker.ObservationFailure):
+                self.observe(b'{"ip":"1.1.1.1"}', b'1.1.1.1', second_length=length)
+        for body in (b'{"ip":"1.1.1.2","ip":"1.1.1.1"}', b'{"ip":"1.1.1.1","n":NaN}'):
+            with self.assertRaises(worker.ObservationFailure):
+                self.observe(body, b'1.1.1.1')
+        self.assertEqual(self.observe(b'{"ip":"1.1.1.1"}', b'1.1.1.1', second_length='7'), BOTH)
 
     def test_required_both_cannot_downgrade(self):
         for missing in (TimeoutError(), ConnectionRefusedError(), 429, 503):
@@ -77,6 +87,9 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
         legacy = config('1')
         implicit = config()
         del implicit._data['PROTON_EXIT_OBSERVATIONS']
+        # Calculated by the original v0.9.0 configuration_digest for this synthetic config.
+        self.assertEqual(policy.configuration_digest(legacy),
+                         '4c9b684d78cdfb19641ab340e49060bb' 'bd427178df8f817a66d76c424a7998f1')
         self.assertEqual(policy.configuration_digest(legacy), policy.configuration_digest(implicit))
         self.assertNotEqual(policy.configuration_digest(config()), policy.configuration_digest(legacy))
         for invalid in ('0', '3', 'auto', True, '02', ''):

@@ -1053,7 +1053,8 @@ cannot silently fall back. Observer outages can interrupt traffic in this mode.
 An [optional, separately installed reference validator](examples/validators/README.md)
 supports a rotating public address on one explicitly approved provisioned
 profile. It makes a fresh RIPEstat routing query each round and requires a
-single approved origin ASN. This does not authorize other peers or update
+single approved origin ASN. Mole checks the installed client public key as
+well as the peer and endpoint. This does not authorize other peers or update
 trackers. See the [wire contract](specs/004-verified-exit-recovery/contracts/validation.md).
 For all deployments, verify `workload_ready`, DNS, forwarded port and client
 readiness separately; a running service is not a successful authorization.

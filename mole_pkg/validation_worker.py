@@ -14,6 +14,7 @@ import time
 
 from .discovery import HEX, public_ipv4
 from .dns_health import healthy_reply
+from .profiles import _decode
 
 ADAPTERS = {'api.ipify.org': '/?format=json', 'checkip.amazonaws.com': '/'}
 LIMIT = 65536
@@ -137,6 +138,15 @@ def _observer_remaining(connection, deadline):
     return remaining
 
 
+def read_body(response):
+    # HTTPResponse.read(n) can return a short body without raising IncompleteRead.
+    length = response.getheader('Content-Length')
+    data = response.read(LIMIT + 1)
+    if len(data) > LIMIT or (length is not None and length != str(len(data))):
+        raise ValueError('invalid response length')
+    return data
+
+
 def observe(targets, *, required=1):
     validate_targets(targets, required=required)
     # Do not retain namespace/firewall administration after admission.
@@ -167,18 +177,16 @@ def observe(targets, *, required=1):
                     failures.append('http_rejected')
                     continue
                 _observer_remaining(connection, adapter_deadline)
-                data = response.read(LIMIT + 1)
+                try:
+                    data = read_body(response)
+                except ValueError:
+                    raise ObservationFailure('response_invalid') from None
                 _observer_remaining(connection, adapter_deadline)
-            if len(data) > LIMIT:
-                raise ObservationFailure('response_invalid')
             try:
                 if plain:
                     address = data.decode('ascii').strip()
                 else:
-                    value = json.loads(data)
-                    if not isinstance(value, dict):
-                        raise ValueError
-                    address = value.get('ip')
+                    address = _decode(data).get('ip')
                 values[target['host']] = public_ipv4(address)
             except (ValueError, TypeError):
                 raise ObservationFailure('response_invalid') from None

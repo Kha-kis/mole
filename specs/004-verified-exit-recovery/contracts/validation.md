@@ -13,5 +13,11 @@ denial schemas stay unchanged. A single error field from the helper
 cannot grant permission. Only fixed, recognized diagnostic codes may be
 logged. An older observer or authorizer cannot downgrade strict mode.
 
+For provisioned attempts the installed local public key must match the
+credential in addition to the peer, endpoint, mark and handshake checks.
+The reference policy caps a grant at the earliest supporting expiry.
+An incomplete route lookup, ambiguous ASN, insufficient validity or
+missing confirmation cannot extend the previous approval.
+
 No changes to validation budgets, existing cgroup rules, console secrets,
 API readiness flags or test-vs-production separation.

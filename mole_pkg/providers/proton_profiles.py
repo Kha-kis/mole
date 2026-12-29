@@ -71,7 +71,14 @@ class ProvisionedProtonProvider(ProtonTransportProvider):
     async def wait_for_boot_clock(self, shutdown):
         """Wait once behind quarantine, without setting or trusting a clock anchor."""
         budget = self.config.proton_boot_clock_wait_seconds
-        if not budget or shutdown.is_set() or self.store._clock_sync_target() is None:
+        if not budget or shutdown.is_set():
+            return
+        try:
+            if self.store._clock_sync_target() is None:
+                return
+        except (OSError, ValueError, TypeError, KeyError):
+            # The mandatory recovery path must still verify this record.
+            log.warning('Profile clock record unavailable during startup')
             return
         deadline = time.monotonic() + budget
         waiting = False

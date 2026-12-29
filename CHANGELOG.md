@@ -22,6 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   starting provisioned recovery. Retain the mandatory clock check.
 - Report fixed diagnostic codes for incomplete observation, policy binding
   and routing lookup failures without recording addresses or responses.
+- Verify the installed provisioned WireGuard client identity on each round.
+  Reject incomplete or ambiguous observer responses.
+- Stage root-owned Python sources on install and upgrade instead of copying
+  checkout permissions or bytecode into the service.
 
 ## [0.9.0] - 2026-12-27
 

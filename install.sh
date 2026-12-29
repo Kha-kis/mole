@@ -177,31 +177,54 @@ fi  # end: dependency check skipped in --upgrade mode
 echo ""
 echo "Installing MOLE..."
 
+# Stage source only. Archive-mode copies may preserve a checkout user's
+# ownership or bytecode, even when the installer itself runs as root.
+lib=/usr/local/lib/mole
+if [ -L "$lib" ] || [ -L "$lib/mole_pkg" ]; then
+    echo 'Refusing symlinked Mole installation.' >&2
+    exit 1
+fi
+install -d -o root -g root -m 0755 "$lib"
+stage=$(mktemp -d "$lib/.install.XXXXXXXX")
+trap 'if [ ! -e "$stage/previous" ]; then rm -rf -- "$stage"; fi' EXIT
+(
+    cd -- "$SCRIPT_DIR"
+    shopt -s globstar
+    umask 022
+    for source in mole_pkg/**/*.py; do
+        if [ ! -f "$source" ] || [ -L "$source" ]; then
+            echo 'Invalid Mole package source.' >&2
+            exit 1
+        fi
+        install -D -o root -g root -m 0644 -- "$source" "$stage/$source"
+    done
+)
+
 # Create and validate the persistent account used by the qBittorrent
 # passthrough. Unlike a systemd DynamicUser, this account can be granted read
 # access to a credential file before the service starts.
 echo -n "  Ensuring qBittorrent passthrough service account... "
-if ! PYTHONPATH="$SCRIPT_DIR" python3 -c \
-    'from mole_pkg.cli import _ensure_qbittorrent_passthrough_account as ensure; raise SystemExit(0 if ensure() else 1)'; then
+if ! python3 -IB -c 'import sys
+sys.path.insert(0, sys.argv[1])
+from mole_pkg.cli import _ensure_qbittorrent_passthrough_account as ensure
+raise SystemExit(0 if ensure() else 1)' "$stage"; then
     echo -e "${RED}failed${NC}"
     exit 1
 fi
 echo -e "${GREEN}done${NC}"
 
-# Install Python package — mirror, don't merge.
-# `cp -r src/ dest/` merges into dest, so files removed from the repo
-# stay on disk forever. Use rsync --delete when available; otherwise
-# wipe and recopy. Either way the deployed tree exactly matches the
-# repo after this step. Stale .pyc files in __pycache__ also get
-# cleaned, so dropped modules can't accidentally load.
+# Replace just the package; preserve adjacent per-instance validators.
 echo -n "  Installing mole_pkg to /usr/local/lib/mole... "
-mkdir -p /usr/local/lib/mole
-if command -v rsync >/dev/null 2>&1; then
-    rsync -a --delete "$SCRIPT_DIR/mole_pkg/" /usr/local/lib/mole/mole_pkg/
-else
-    rm -rf /usr/local/lib/mole/mole_pkg
-    cp -r "$SCRIPT_DIR/mole_pkg" /usr/local/lib/mole/
+if [ -e "$lib/mole_pkg" ]; then
+    mv -T -- "$lib/mole_pkg" "$stage/previous"
 fi
+if ! mv -T -- "$stage/mole_pkg" "$lib/mole_pkg"; then
+    if [ -e "$stage/previous" ]; then
+        mv -T -- "$stage/previous" "$lib/mole_pkg"
+    fi
+    exit 1
+fi
+rm -rf -- "$stage/previous"
 echo -e "${GREEN}done${NC}"
 
 # Create wrapper script

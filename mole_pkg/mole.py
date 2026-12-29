@@ -236,9 +236,17 @@ class Mole:
         # The clock wait must not consume a validation or activation deadline.
         # prepare_recovery checks sync again before writing a new boot anchor.
         if self._profile_mode:
-            await self.provider.wait_for_boot_clock(self.shutdown_event)
+            try:
+                await self.provider.wait_for_boot_clock(self.shutdown_event)
+            except asyncio.CancelledError:
+                self.shutdown_event.set()
+                raise
+            finally:
+                if self.shutdown_event.is_set():
+                    from .validation import _finish_cleanup
+                    teardown = asyncio.create_task(asyncio.wait_for(self._cleanup(), timeout=45))
+                    await _finish_cleanup(teardown)
             if self.shutdown_event.is_set():
-                await self._cleanup()
                 return
 
         # Start DNS server in namespace if enabled (must start BEFORE VPN connects)
@@ -388,12 +396,15 @@ class Mole:
         if (attempt != self._validation_attempt or attempt.generation != self.state.generation or
                 attempt.process_identity != _process_identity(os.getpid())):
             raise RuntimeError('stale transport identity')
-        for query, expected in [('peers', attempt.candidate['public_key']),
-                                ('endpoints', attempt.candidate['public_key'] + '\t' +
-                                 attempt.candidate['entry_ip'] + ':51820')]:
+        checks = [('peers', attempt.candidate['public_key']),
+                  ('endpoints', attempt.candidate['public_key'] + '\t' +
+                   attempt.candidate['entry_ip'] + ':51820')]
+        if attempt.candidate.get('source') == 'provisioned':
+            checks.append(('public-key', attempt.candidate['credential_public_key']))
+        for query, expected in checks:
             result = await async_run_in_netns(['wg', 'show', 'mole', query], self.config.netns, 2)
             if result.returncode or result.stdout.strip() != expected:
-                raise RuntimeError('installed peer changed')
+                raise RuntimeError('installed WireGuard identity changed')
         mark = await async_run_in_netns(['wg', 'show', 'mole', 'fwmark'], self.config.netns, 2)
         if mark.returncode or mark.stdout.strip().lower() not in ('0xca6c', '51820'):
             raise RuntimeError('unexpected WireGuard mark')
