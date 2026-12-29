@@ -68,6 +68,36 @@ class ProvisionedProtonProvider(ProtonTransportProvider):
     async def authenticate(self):
         return await self.prepare_recovery()
 
+    async def wait_for_boot_clock(self, shutdown):
+        """Wait once behind quarantine, without setting or trusting a clock anchor."""
+        budget = self.config.proton_boot_clock_wait_seconds
+        if not budget or shutdown.is_set() or self.store._clock_sync_target() is None:
+            return
+        deadline = time.monotonic() + budget
+        waiting = False
+        while not shutdown.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                result = await self._lease_command(list(CLOCK_SYNC_COMMAND), timeout=min(5, remaining))
+                _require_clock_sync(result)
+            except (asyncio.TimeoutError, OSError, ProfileError):
+                if not waiting:
+                    log.info('Waiting for synchronized time before profile startup')
+                    waiting = True
+            else:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                await asyncio.wait_for(shutdown.wait(), min(1, remaining))
+            except asyncio.TimeoutError:
+                continue
+        if not shutdown.is_set():
+            log.warning('Profile boot clock wait expired; synchronization still required')
+
     async def prepare_recovery(self):
         try:
             current = self._current() if self._trial_revision is None else None
@@ -142,6 +172,7 @@ class ProvisionedProtonProvider(ProtonTransportProvider):
             self._selected_server = None
             self.state.recovery_reason = str(error) if isinstance(error, ProfileError) and str(error) in (
                 'profile_expired', 'profile_clock_invalid') else 'profile_invalid'
+            log.warning('Profile recovery refused: %s', self.state.recovery_reason)
             return False
 
     def authorization_current(self, candidate):

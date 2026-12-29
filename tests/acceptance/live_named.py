@@ -392,7 +392,7 @@ def supervise(receipt, args, *, soak=False):
             threading.Thread(target=pump,args=(listener,peer),daemon=True).start()
         (scratch/'policy.json').write_text(json.dumps(policy, sort_keys=True))
         # Both private roots lack host DNS; stage the same two fixed TLS observers.
-        names = ('api.ipify.org', 'ifconfig.co')
+        names = ('api.ipify.org', 'checkip.amazonaws.com')
         output = '127.0.0.1 localhost\n'
         for name in names:
             addr = socket.getaddrinfo(name,443,socket.AF_INET,socket.SOCK_STREAM)[0][4][0]

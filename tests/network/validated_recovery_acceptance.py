@@ -117,8 +117,8 @@ async def https(r,w):
         host=next((v.split(b':',1)[1].strip().decode() for v in header.split(b'\r\n') if v.lower().startswith(b'host:')),'')
         if mode=='hang':await asyncio.sleep(30);return
         code=302 if mode=='redirect' else 200
-        ip='9.9.9.9' if mode=='conflict' and host=='ifconfig.co' else '1.1.1.1'
-        body=json.dumps({'ip':ip,'padding':'x'*70000 if mode=='oversize' else ''}).encode()
+        ip='9.9.9.9' if mode=='conflict' and host=='checkip.amazonaws.com' else '1.1.1.1'
+        body=ip.encode() if host=='checkip.amazonaws.com' else json.dumps({'ip':ip,'padding':'x'*70000 if mode=='oversize' else ''}).encode()
         extra=b'Location: https://api.ipify.org/redirected\r\n' if code==302 else b''
         w.write(('HTTP/1.1 %d Test\r\nContent-Type: application/json\r\nContent-Length: %d\r\n'%(code,len(body))).encode()+extra+b'Connection: close\r\n\r\n'+body)
         await w.drain()
@@ -151,7 +151,7 @@ async def observer_matrix(name, peer, group, gate, attempt, processes, run, echo
     certificate, key = fixture / 'ca.pem', fixture / 'key.pem'
     command('openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256',
             '-nodes', '-subj', '/CN=api.ipify.org', '-addext',
-            'subjectAltName=DNS:api.ipify.org,DNS:ifconfig.co', '-days', '1',
+            'subjectAltName=DNS:api.ipify.org,DNS:checkip.amazonaws.com', '-days', '1',
             '-keyout', str(key), '-out', str(certificate))
     stop(echo)
     processes.remove(echo)
@@ -166,14 +166,15 @@ async def observer_matrix(name, peer, group, gate, attempt, processes, run, echo
         admitted.set()
     gate.prepare_probe = fixture_probe
     targets = [dict(host='api.ipify.org', path='/?format=json', ip='8.8.8.8'),
-               dict(host='ifconfig.co', path='/json', ip='9.9.9.9')]
+               dict(host='checkip.amazonaws.com', path='/', ip='9.9.9.9')]
     async def resolved(deadline):
         return targets
     config = Config('/nonexistent')
     config._data.update(NETNS_NAME=name, PROTON_VALIDATION_CGROUP_ROOT=str(group))
     results = {}
     try:
-        for mode in ('good', 'redirect', 'conflict', 'oversize', 'bad_ca', 'bad_sni', 'hang'):
+        for mode in ('good', 'strict', 'redirect', 'conflict', 'oversize', 'bad_ca', 'bad_sni', 'hang'):
+            config._data['PROTON_EXIT_OBSERVATIONS'] = '2' if mode == 'strict' else '1'
             server.stdin.write(json.dumps({'mode': mode}) + '\n')
             server.stdin.flush()
             json.loads(line(server))
@@ -212,17 +213,18 @@ async def observer_matrix(name, peer, group, gate, attempt, processes, run, echo
                 try:
                     observed = await task
                 except (RuntimeError, ValueError):
-                    if mode == 'good':
+                    if mode in ('good', 'strict'):
                         raise
                     results[mode] = 'rejected'
                 else:
-                    if mode != 'good' or observed != '1.1.1.1':
+                    expected = {t['host']: '1.1.1.1' for t in targets} if mode == 'strict' else '1.1.1.1'
+                    if mode not in ('good', 'strict') or observed != expected:
                         raise RuntimeError('unsafe observer response was accepted')
                     results[mode] = 'passed'
                 server.stdin.write('{}\n')
                 server.stdin.flush()
                 stats = json.loads(line(server))
-                if mode == 'good' and (stats['requests'] != 2 or stats['sni'] != ['api.ipify.org', 'ifconfig.co']):
+                if mode in ('good', 'strict') and (stats['requests'] != 2 or stats['sni'] != ['api.ipify.org', 'checkip.amazonaws.com']):
                     raise RuntimeError('HTTPS SNI or fixed adapter coverage failed')
                 if mode == 'redirect' and stats['requests'] != 2:
                     raise RuntimeError('observer followed a redirect')

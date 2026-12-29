@@ -26,7 +26,8 @@ Workload UID, including root/nobody, is not a probe identity. Cgroup handles mus
 not be reused while stale rules/evidence reference them. Remove allowances before
 removing the group. Parent cancellation kills/reaps owned descendants first.
 
-Only fixed HTTPS adapters for `api.ipify.org` and `ifconfig.co` are supported.
+Only fixed HTTPS adapters for `api.ipify.org` and `checkip.amazonaws.com` are
+supported as of v0.10. See the [strict observation extension](../../004-verified-exit-recovery/contracts/validation.md).
 Use resolved public IPv4 addresses, bind to the VPN device, preserve SNI and
 verify the certificate. Do not trust environment proxy settings or follow a
 redirect. No shared namespace DNS while quarantined. Host bootstrap lookup is

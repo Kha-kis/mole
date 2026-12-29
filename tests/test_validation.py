@@ -145,7 +145,7 @@ class OwnedValidatorTests(unittest.IsolatedAsyncioTestCase):
         import asyncio
         from unittest.mock import AsyncMock, Mock
         from mole_pkg.validation import ExitValidator
-        validator = ExitValidator(Mock(), Mock())
+        validator = ExitValidator({}, Mock())
         validator.observe = AsyncMock(return_value='1.1.1.1')
         async def blocked_transport(value):
             await asyncio.sleep(30)
@@ -188,7 +188,7 @@ class OwnedValidatorTests(unittest.IsolatedAsyncioTestCase):
     async def test_transport_failure_has_fixed_stage_without_inner_message(self):
         from unittest.mock import AsyncMock, Mock
         from mole_pkg.validation import ExitValidator
-        validator = ExitValidator(Mock(), Mock())
+        validator = ExitValidator({}, Mock())
         validator.observe = AsyncMock(return_value='1.1.1.1')
         transport = AsyncMock(side_effect=RuntimeError('secret-handshake-detail'))
         value = attempt()

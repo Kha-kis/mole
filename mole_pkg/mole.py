@@ -233,6 +233,14 @@ class Mole:
         if instance is not None:
             notify_network_ready()
 
+        # The clock wait must not consume a validation or activation deadline.
+        # prepare_recovery checks sync again before writing a new boot anchor.
+        if self._profile_mode:
+            await self.provider.wait_for_boot_clock(self.shutdown_event)
+            if self.shutdown_event.is_set():
+                await self._cleanup()
+                return
+
         # Start DNS server in namespace if enabled (must start BEFORE VPN connects)
         if self.config.dot_enabled:
             self._start_dns_server(repair_cached=self._profile_mode)

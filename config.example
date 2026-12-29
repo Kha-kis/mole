@@ -48,6 +48,8 @@ PIA_REGION=ca_toronto
 # Recommended new setup: imported profiles; no account credentials required.
 # PROTON_CONNECTION_MODE=provisioned
 # PROTON_PROFILE_DIR=/var/lib/mole/profiles
+# First boot only; 0-45 seconds. Zero skips waiting, not the mandatory time check.
+# PROTON_BOOT_CLOCK_WAIT_SECONDS=35
 # PROTON_EXIT_VALIDATOR=/usr/local/libexec/mole-exit-validator
 # PROTON_VALIDATION_CGROUP_ROOT=/sys/fs/cgroup/system.slice/mole.service/probes
 # Obtain profiles/expiry evidence separately, import, then queue activation.
@@ -349,5 +351,8 @@ WATCHDOG_MAX_FAILURES=3
 PROTON_RECOVERY_MODE=legacy
 PROTON_DISCOVERY_MAX_AGE=86400
 PROTON_RECOVERY_CYCLE_TIMEOUT=300
+# Require 1 or 2 agreeing HTTPS observations in validated mode. Two requires
+# exit_observations_v1 on the external validator. See examples/validators/.
+# PROTON_EXIT_OBSERVATIONS=1
 # PROTON_EXIT_VALIDATOR=/usr/local/libexec/mole-exit-policy
 # PROTON_VALIDATION_CGROUP_ROOT=/sys/fs/cgroup/system.slice/mole.service/probes

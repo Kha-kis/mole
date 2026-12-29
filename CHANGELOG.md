@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-29
+
+### Added
+- Optional dual HTTPS exit observations with explicit validator capability
+  negotiation. Existing configurations keep single-success tolerance.
+- An opt-in provisioned profile validator for an explicitly bound peer
+  and approved routing origins, with no automatic approvals or offline cache.
+
+### Fixed
+- Replace the rate-limited secondary observer with AWS Check IP. Operators
+  using an egress allowlist should review the new fixed hostname.
+- Wait behind quarantine for clock synchronization on a new boot before
+  starting provisioned recovery. Retain the mandatory clock check.
+- Report fixed diagnostic codes for incomplete observation, policy binding
+  and routing lookup failures without recording addresses or responses.
+
 ## [0.9.0] - 2026-12-27
 
 ### Added

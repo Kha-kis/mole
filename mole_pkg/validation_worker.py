@@ -15,7 +15,7 @@ import time
 from .discovery import HEX, public_ipv4
 from .dns_health import healthy_reply
 
-ADAPTERS = {'api.ipify.org': '/?format=json', 'ifconfig.co': '/json'}
+ADAPTERS = {'api.ipify.org': '/?format=json', 'checkip.amazonaws.com': '/'}
 LIMIT = 65536
 # Leave the local forwarding resolver time to finish a default 2-second
 # attempt and short retry. Reserve a chance for later configured resolvers.
@@ -38,8 +38,9 @@ class TemporaryDNSFailure(ValueError):
     """All fixed bootstrap targets received a temporary resolver error."""
 
 
-def validate_targets(targets):
-    if not isinstance(targets, list) or not 1 <= len(targets) <= 2:
+def validate_targets(targets, *, required=1):
+    if (type(required) is not int or required not in (1, 2) or
+            not isinstance(targets, list) or not required <= len(targets) <= len(ADAPTERS)):
         raise ValueError('invalid probe targets')
     seen = set()
     for target in targets:
@@ -49,7 +50,15 @@ def validate_targets(targets):
             raise ValueError('invalid probe adapter')
         public_ipv4(target.get('ip'))
         seen.add(target['host'])
+    if len({target['ip'] for target in targets}) < required:
+        raise ValueError('independent probe targets required')
     return targets
+
+
+def agreed_address(observations):
+    if not isinstance(observations, dict) or set(observations) != set(ADAPTERS):
+        raise ValueError('both exit observations required')
+    return parse_observations([{'ip': value} for value in observations.values()])
 
 
 def parse_observations(values):
@@ -128,8 +137,8 @@ def _observer_remaining(connection, deadline):
     return remaining
 
 
-def observe(targets):
-    validate_targets(targets)
+def observe(targets, *, required=1):
+    validate_targets(targets, required=required)
     # Do not retain namespace/firewall administration after admission.
     if os.geteuid() == 0:
         os.setgroups([])
@@ -139,7 +148,7 @@ def observe(targets):
         raise RuntimeError('cannot restrict observer privileges')
     # Leave time for the fixed JSON reply before the parent's ten-second cap.
     deadline = time.monotonic() + 9
-    values = []
+    values = {}
     failures = []
     for target in targets:
         remaining = deadline - time.monotonic()
@@ -149,7 +158,8 @@ def observe(targets):
         connection = BoundHTTPS(target, min(5, remaining))
         try:
             with observer_timeout(_observer_remaining(connection, adapter_deadline)):
-                connection.request('GET', target['path'], headers={'Accept': 'application/json',
+                plain = target['host'] == 'checkip.amazonaws.com'
+                connection.request('GET', target['path'], headers={'Accept': 'text/plain' if plain else 'application/json',
                                    'User-Agent': 'mole-exit-validation/1', 'Connection': 'close'})
                 _observer_remaining(connection, adapter_deadline)
                 response = connection.getresponse()
@@ -162,13 +172,16 @@ def observe(targets):
             if len(data) > LIMIT:
                 raise ObservationFailure('response_invalid')
             try:
-                value = json.loads(data)
-                if not isinstance(value, dict):
-                    raise ValueError
-                public_ipv4(value.get('ip'))
+                if plain:
+                    address = data.decode('ascii').strip()
+                else:
+                    value = json.loads(data)
+                    if not isinstance(value, dict):
+                        raise ValueError
+                    address = value.get('ip')
+                values[target['host']] = public_ipv4(address)
             except (ValueError, TypeError):
                 raise ObservationFailure('response_invalid') from None
-            values.append(value)
         except ssl.SSLError:
             raise ObservationFailure('tls_failed') from None
         except (TimeoutError, socket.timeout):
@@ -184,12 +197,15 @@ def observe(targets):
             raise ObservationFailure('response_invalid') from None
         finally:
             connection.close()
-    if not values:
+    if len(values) < required:
         reason = next((item for item in failures if item not in TRANSIENT_OBSERVATION_REASONS),
                       failures[0] if failures else 'observer_failed')
         raise ObservationFailure(reason)
     try:
-        return parse_observations(values)
+        if required == 2:
+            agreed_address(values)
+            return values
+        return parse_observations([{'ip': value} for value in values.values()])
     except ValueError:
         raise ObservationFailure('conflicting_exits') from None
 
@@ -270,8 +286,10 @@ def main():
             if (not isinstance(request, dict) or any(not isinstance(request.get(key), str) or
                     not HEX.fullmatch(request[key]) for key in ('nonce', 'round_id'))):
                 raise ValueError
-            result = dict(exit_ip=observe(request['targets']), nonce=request['nonce'],
-                          round_id=request['round_id'])
+            required = request.get('required', 1)
+            observed = observe(request['targets'], required=required)
+            result = dict(nonce=request['nonce'], round_id=request['round_id'])
+            result['observations' if required == 2 else 'exit_ip'] = observed
         else:
             raise ValueError
         print(json.dumps(result), flush=True)

@@ -1,0 +1,11 @@
+#!/usr/bin/python3 -IB
+"""Install beside the root-owned mole_pkg directory, once per policy."""
+from pathlib import Path
+import sys
+
+if __name__ == '__main__':
+    entry = Path(__file__).resolve()
+    sys.path.insert(0, str(entry.parent))
+    from mole_pkg.provisioned_exit import main
+
+    raise SystemExit(main(entry))

@@ -15,9 +15,11 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Mapping, Optional
 
+from .config import exit_observation_count
 from .discovery import HEX, canonical_candidate, public_ipv4
 from .utils import log
-from .validation_worker import OBSERVATION_REASONS, TRANSIENT_OBSERVATION_REASONS, validate_targets
+from .validation_worker import (OBSERVATION_REASONS, TRANSIENT_OBSERVATION_REASONS,
+                                agreed_address, validate_targets)
 
 
 class AuthorizationDenied(ValueError):
@@ -26,7 +28,8 @@ class AuthorizationDenied(ValueError):
 
 VALIDATION_STAGES = frozenset(('identity', 'policy', 'round', 'validation', 'bootstrap',
     'admission', 'observation', 'cleanup', 'transport', 'authorizer', 'evidence', 'grant', 'readback'))
-BOOTSTRAP_REASONS = frozenset(('dns_temporary_failure', 'dns_timeout'))
+BOOTSTRAP_REASONS = frozenset(('dns_temporary_failure', 'dns_timeout', 'insufficient_observers'))
+AUTHORIZER_REASONS = frozenset(('policy_invalid', 'binding_mismatch', 'route_unavailable', 'route_invalid'))
 BOOTSTRAP_ATTEMPT_SECONDS = 3
 BOOTSTRAP_RETRY_DELAY = .25
 
@@ -35,13 +38,14 @@ class ValidationStageError(RuntimeError):
     """Only fixed identifiers, never inner errors or helper output, are public."""
     def __init__(self, stage, reason=None):
         self.stage = stage if stage in VALIDATION_STAGES else 'validation'
-        reasons = {'observation': OBSERVATION_REASONS, 'bootstrap': BOOTSTRAP_REASONS}
+        reasons = {'observation': OBSERVATION_REASONS, 'bootstrap': BOOTSTRAP_REASONS,
+                   'authorizer': AUTHORIZER_REASONS}
         self.reason = reason if isinstance(reason, str) and reason in reasons.get(self.stage, ()) else None
         self.retryable = self.stage == 'observation' and self.reason in TRANSIENT_OBSERVATION_REASONS
         super().__init__('validation failed at ' + self.stage)
 
 
-def parse_observation_reply(reply, returncode, attempt, round_):
+def parse_observation_reply(reply, returncode, attempt, round_, *, required=1):
     if (not isinstance(reply, dict) or reply.get('nonce') != attempt.nonce or
             reply.get('round_id') != round_.id):
         raise ValidationStageError('observation')
@@ -51,10 +55,13 @@ def parse_observation_reply(reply, returncode, attempt, round_):
                 isinstance(reply.get('reason'), str) and reply['reason'] in OBSERVATION_REASONS):
             raise ValidationStageError('observation', reply['reason'])
         raise ValidationStageError('observation')
-    if set(reply) != {'exit_ip', 'nonce', 'round_id'}:
-        raise ValidationStageError('observation')
     try:
-        return public_ipv4(reply['exit_ip'])
+        if required == 2 and set(reply) == {'observations', 'nonce', 'round_id'}:
+            agreed_address(reply['observations'])
+            return reply['observations']
+        if required == 1 and set(reply) == {'exit_ip', 'nonce', 'round_id'}:
+            return public_ipv4(reply['exit_ip'])
+        raise ValidationStageError('observation')
     except (ValueError, TypeError):
         raise ValidationStageError('observation', 'response_invalid') from None
 
@@ -78,6 +85,9 @@ def configuration_digest(config):
     values = {key: config.get(key, '') for key in (
         'VPN_PROVIDER', 'PROTON_FAILOVER_SERVERS', 'PROTON_SERVER', 'PROTON_TIER',
         'PROTON_PREFER_P2P', 'PORT_FORWARD', 'NETNS_NAME', 'PROTON_RECOVERY_MODE')}
+    # Preserve the exact pre-extension digest for existing external policies.
+    if exit_observation_count(config) == 2:
+        values['PROTON_EXIT_OBSERVATIONS'] = '2'
     if config.get('PROTON_CONNECTION_MODE', 'api') == 'provisioned':
         values.update(PROTON_CONNECTION_MODE='provisioned',
                       PROTON_PROFILE_DIR=config.get('PROTON_PROFILE_DIR', ''))
@@ -220,24 +230,26 @@ class ExitValidator:
         self._observer_command = _observer_command
         self._resolve_targets = _resolve_targets
 
-    async def describe(self, config_digest, deadline):
+    async def _describe(self, config_digest, deadline, *, provisioned):
         executable = trusted_executable(self.config.get('PROTON_EXIT_VALIDATOR', ''))
         reply = await bounded_json_command([executable],
                     dict(operation='describe', config_digest=config_digest), deadline - time.monotonic())
         revision = reply.get('policy_revision')
         if not isinstance(revision, str) or not HEX.fullmatch(revision):
             raise ValueError('invalid validator policy revision')
+        capabilities = reply.get('capabilities')
+        if provisioned and (not isinstance(capabilities, list) or 'provisioned_profiles_v1' not in capabilities):
+            raise ValueError('validator does not support provisioned profiles')
+        if exit_observation_count(self.config) == 2 and (
+                not isinstance(capabilities, list) or 'exit_observations_v1' not in capabilities):
+            raise ValueError('validator does not support strict exit observations')
         return revision
 
+    async def describe(self, config_digest, deadline):
+        return await self._describe(config_digest, deadline, provisioned=False)
+
     async def describe_profiles(self, config_digest: str, deadline: float) -> str:
-        executable = trusted_executable(self.config.get('PROTON_EXIT_VALIDATOR', ''))
-        reply = await bounded_json_command([executable],
-            dict(operation='describe', config_digest=config_digest), deadline - time.monotonic())
-        revision, capabilities = reply.get('policy_revision'), reply.get('capabilities')
-        if (not isinstance(revision, str) or not HEX.fullmatch(revision) or
-                not isinstance(capabilities, list) or 'provisioned_profiles_v1' not in capabilities):
-            raise ValueError('validator does not support provisioned profiles')
-        return revision
+        return await self._describe(config_digest, deadline, provisioned=True)
 
     def _create_cgroup(self, attempt, round_):
         root = validate_cgroup_root(self.config.get('PROTON_VALIDATION_CGROUP_ROOT', ''))
@@ -269,7 +281,9 @@ class ExitValidator:
                     targets = validate_targets(reply['targets'])
                     if time.monotonic() >= cutoff:
                         raise ValidationStageError('bootstrap')
-                    return targets
+                    if len(targets) >= exit_observation_count(self.config):
+                        return targets
+                    reason = 'insufficient_observers'
             if index or cutoff - time.monotonic() <= BOOTSTRAP_RETRY_DELAY:
                 break
             await asyncio.sleep(BOOTSTRAP_RETRY_DELAY)
@@ -280,7 +294,9 @@ class ExitValidator:
             if self._resolve_targets is None:
                 targets = await self._bootstrap_targets(deadline)
             else:
-                targets = validate_targets(await self._resolve_targets(deadline))
+                targets = await self._resolve_targets(deadline)
+            required = exit_observation_count(self.config)
+            validate_targets(targets, required=required)
         with validation_stage('admission'):
             group = self._create_cgroup(attempt, round_)
         cancellation = None
@@ -299,13 +315,15 @@ class ExitValidator:
                     await self.gate.prepare_probe(attempt, round_, group, targets)
                     with validation_stage('observation'):
                         request = dict(targets=targets, nonce=attempt.nonce, round_id=round_.id)
+                        if required == 2:
+                            request['required'] = required
                         if process.stdin is None:
                             raise RuntimeError('observer input pipe unavailable')
                         process.stdin.write(json.dumps(request).encode() + b'\n')
                         await process.stdin.drain()
                         process.stdin.close()
                         reply = await asyncio.wait_for(_json_line(process), min(10, deadline - time.monotonic()))
-                        return parse_observation_reply(reply, await process.wait(), attempt, round_)
+                        return parse_observation_reply(reply, await process.wait(), attempt, round_, required=required)
         except asyncio.CancelledError as error:
             cancellation = error
             raise
@@ -326,17 +344,24 @@ class ExitValidator:
         stage = 'observation'
         async def execute():
             nonlocal stage
-            exit_ip = await self.observe(attempt, round_, deadline)
+            observed = await self.observe(attempt, round_, deadline)
+            with validation_stage('observation'):
+                strict = exit_observation_count(self.config) == 2
+                exit_ip = agreed_address(observed) if strict else public_ipv4(observed)
             stage = 'transport'
             with validation_stage(stage):
                 transport_deadline = await transport_probe(attempt)
             stage = 'authorizer'
             with validation_stage(stage):
                 executable = trusted_executable(self.config.get('PROTON_EXIT_VALIDATOR', ''))
-                response = await bounded_json_command([executable], dict(
-                    operation='validate', attempt=attempt.to_dict(), round_id=round_.id,
-                    exit_ip=exit_ip, policy_revision=attempt.policy_revision,
-                    config_digest=configuration_digest(self.config)), deadline - time.monotonic())
+                request = dict(operation='validate', attempt=attempt.to_dict(), round_id=round_.id,
+                               exit_ip=exit_ip, policy_revision=attempt.policy_revision,
+                               config_digest=configuration_digest(self.config))
+                if strict:
+                    request['observations'] = observed
+                response = await bounded_json_command([executable], request, deadline - time.monotonic())
+                if set(response) == {'error'}:
+                    raise ValidationStageError('authorizer', response['error'])
             stage = 'evidence'
             with validation_stage(stage):
                 return parse_evidence(response, round_, exit_ip, now_wall=time.time(), now_mono=time.monotonic(),
