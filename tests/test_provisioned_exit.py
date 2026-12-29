@@ -9,7 +9,7 @@ import stat
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 from urllib.parse import parse_qs, urlsplit
 
 from mole_pkg.validation import Attempt, AuthorizationDenied, ValidationRound, parse_evidence
@@ -192,6 +192,17 @@ class ExitApproval(unittest.TestCase):
                 self.assertEqual(self.helper.respond(self.request, self.policy), {'error': 'route_invalid'})
                 self.assertEqual(lookup.call_count, 2)
 
+    def test_refresh_cannot_switch_between_two_approved_origins(self):
+        policy = dict(self.policy, approved_asns=[64496, 64497])
+        revision = self.helper.revision(policy)
+        request = dict(self.request, policy_revision=revision,
+                       attempt=dict(self.request['attempt'], policy_revision=revision))
+        short = dict(route(), expiry=stamp(6), cached=True)
+        changed = dict(route(), data=dict(short['data'], asns=[{'asn': 64497}]))
+        with patch.object(self.helper, 'lookup', side_effect=[short, changed]) as lookup:
+            self.assertEqual(self.helper.respond(request, policy), {'error': 'route_invalid'})
+            self.assertEqual(lookup.call_args_list, [call(IP), call(IP, refresh=True)])
+
     def test_credential_validity_must_bound_evidence(self):
         request = dict(self.request, attempt=dict(self.request['attempt'],
                        credential_deadline=time.monotonic()+97))
@@ -258,7 +269,7 @@ class ExitApproval(unittest.TestCase):
     def test_timeout_and_short_cache_share_one_retry(self):
         with patch.object(self.helper, 'lookup', side_effect=[TimeoutError(), route()]) as lookup:
             self.assertTrue(self.helper.authorize(self.request, self.policy)['allowed'])
-            self.assertEqual(lookup.call_count, 2)
+            self.assertEqual(lookup.call_args_list, [call(IP), call(IP)])
         short = dict(route(), expiry=stamp(19), cached=True)
         for outcomes in ([short, TimeoutError()], [TimeoutError(), short]):
             with patch.object(self.helper, 'lookup', side_effect=outcomes) as lookup:
