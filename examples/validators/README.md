@@ -23,12 +23,14 @@ a single origin and no filtered entries. The approval expires by the
 earliest of response expiry, snapshot age limit, profile expiry, credential
 deadline and 120 seconds. Less than 90 seconds of coverage is rejected.
 Only a timeout or an otherwise authorized, short-lived cached response
-permits one more query, within the unchanged validation deadline. No stale
-authorization is reused.
+permits one more query, within the unchanged validation deadline. For a
+short cache lifetime the retry uses [RIPEstat's as-of query](https://stat.ripe.net/docs/data-api/api-endpoints/prefix-overview)
+for the current second. It must confirm the same prefix and origin with
+an equally recent or newer snapshot. No stale authorization is reused.
 
 ## Setup
 
-1. Install Mole v0.10.0 or later. Keep the previous validator and config
+1. Install Mole v0.10.1 or later. Keep the previous validator and config
    available for rollback. Use a separate root-owned entry per instance.
    Use the packaged installer or ensure all imported modules, their directories
    and the wrapper are root-owned and not group- or world-writable. The

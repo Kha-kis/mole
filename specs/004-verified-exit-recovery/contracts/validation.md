@@ -18,6 +18,10 @@ credential in addition to the peer, endpoint, mark and handshake checks.
 The reference policy caps a grant at the earliest supporting expiry.
 An incomplete route lookup, ambiguous ASN, insufficient validity or
 missing confirmation cannot extend the previous approval.
+Only an otherwise qualifying short-lived cached route may trigger an
+as-of-now refresh. The result must independently cover the gate lifetime,
+confirm the same prefix and origin and not regress the snapshot time.
+Timeout and refresh share a single extra request under the same deadline.
 
 No changes to validation budgets, existing cgroup rules, console secrets,
 API readiness flags or test-vs-production separation.

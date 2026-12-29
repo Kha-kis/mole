@@ -10,6 +10,7 @@ import socket
 import ssl
 import sys
 import time
+from typing import NamedTuple
 
 from .config import Config, exit_observation_count
 from .discovery import HEX, public_ipv4
@@ -24,6 +25,14 @@ MAX_SNAPSHOT_AGE = 16 * 3600
 
 class RouteError(ValueError):
     """Only a fixed route failure code may reach the daemon."""
+
+
+class _Route(NamedTuple):
+    origin: int
+    prefix: ipaddress.IPv4Network
+    snapshot: float
+    expiry: float
+    cached: bool
 
 
 def _digest(obj):
@@ -77,7 +86,11 @@ def lookup(address, *, refresh=False):
     client = http.client.HTTPSConnection('stat.ripe.net', timeout=5, context=ssl.create_default_context())
     try:
         path = '/data/prefix-overview/data.json?resource=' + public_ipv4(address) + '&min_peers_seeing=1'
-        client.request('GET', path + ('&cache=ignore' if refresh else ''),
+        if refresh:
+            # A cache bypass hint can still return the same expiring entry.
+            # Request the route as of now; validate the actual snapshot below.
+            path += '&query_time=' + str(int(time.time()))
+        client.request('GET', path,
                        headers={'Accept': 'application/json', 'Cache-Control': 'no-cache',
                                 'Connection': 'close', 'User-Agent': 'Mole-exit-validation/1'})
         response = client.getresponse()
@@ -120,7 +133,7 @@ def _origin(ip, *, refresh=False):
         number = origins[0]['asn']
         if type(number) is not int or not 1 <= number <= 4294967295:
             raise ValueError
-        return number, min(expiry, snapshot + MAX_SNAPSHOT_AGE), result['cached']
+        return _Route(number, network, snapshot, min(expiry, snapshot + MAX_SNAPSHOT_AGE), result['cached'])
     except RouteError:
         raise
     except (TimeoutError, socket.timeout):
@@ -140,21 +153,23 @@ def _check_credential(attempt):
 def _route_for_attempt(ip, attempt, origins):
     # The caller supervises this whole helper with the original round deadline.
     # One second request at most, shared between timeout and short cache cases.
-    refresh_origin = None
+    prior = None
     for index in range(2):
         _check_credential(attempt)
         try:
-            origin, expiry, cached = _origin(ip, refresh=refresh_origin is not None)
+            route = _origin(ip, refresh=prior is not None)
         except (TimeoutError, socket.timeout):
             if index:
                 raise RouteError('route_unavailable') from None
             continue
-        if refresh_origin is not None and origin != refresh_origin:
+        if prior is not None and (route.origin != prior.origin or route.prefix != prior.prefix or
+                                  route.snapshot < prior.snapshot):
             raise RouteError('route_invalid')
-        if not index and origin in origins and cached and 0 < expiry - time.time() < FENCE_SECONDS:
-            refresh_origin = origin
+        if (not index and route.origin in origins and route.cached and
+                0 < route.expiry - time.time() < FENCE_SECONDS):
+            prior = route
             continue
-        return origin, expiry
+        return route.origin, route.expiry
     raise RouteError('route_unavailable')
 
 

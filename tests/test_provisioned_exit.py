@@ -9,7 +9,8 @@ import stat
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
+from urllib.parse import parse_qs, urlsplit
 
 from mole_pkg.validation import Attempt, AuthorizationDenied, ValidationRound, parse_evidence
 from test_discovery import KEY, OTHER_KEY
@@ -152,6 +153,56 @@ class ExitApproval(unittest.TestCase):
             self.assertFalse(self.helper.respond(self.request, self.policy).get('allowed'))
             lookups.assert_called_once_with(IP)
 
+    def test_cache_hint_does_not_guarantee_a_fresh_response(self):
+        now = int(time.time())
+        short = dict(route(), expiry=stamp(6), cached=True)
+        fresh = dict(short, expiry=stamp(106), cached=False)
+        with patch.object(self.helper.time, 'time', return_value=now), \
+                patch.object(self.helper.http.client, 'HTTPSConnection') as http:
+            client = http.return_value
+            response = client.getresponse.return_value
+            response.status = 200
+            queries = []
+
+            def serve(method, path, headers):
+                self.assertEqual(method, 'GET')
+                self.assertEqual(urlsplit(path).path, '/data/prefix-overview/data.json')
+                params = parse_qs(urlsplit(path).query)
+                queries.append(params)
+                reply = fresh if params.get('query_time') == [str(now)] else short
+                body = json.dumps(reply).encode()
+                response.getheader.side_effect = {'Content-Length': str(len(body))}.get
+                response.read.return_value = body
+
+            client.request.side_effect = serve
+            result = self.helper.respond(self.request, self.policy)
+        normal = dict(resource=[IP], min_peers_seeing=['1'])
+        self.assertEqual(queries, [normal, dict(normal, query_time=[str(now)])])
+        self.assertTrue(result['allowed'])
+        self.assertEqual(result['expires_wall'], self.helper._timestamp(fresh['expiry']))
+        self.assertEqual(client.close.call_count, 2)
+
+    def test_refresh_rejects_a_changed_route_or_older_snapshot(self):
+        short = dict(route(), expiry=stamp(6), cached=True)
+        for changes in (dict(resource='1.1.0.0/16'), dict(query_time=stamp(-4000)),
+                        dict(asns=[{'asn': 64497}])):
+            fresh = dict(route(), data=dict(short['data'], **changes))
+            with self.subTest(changes=changes), \
+                    patch.object(self.helper, 'lookup', side_effect=[short, fresh]) as lookup:
+                self.assertEqual(self.helper.respond(self.request, self.policy), {'error': 'route_invalid'})
+                self.assertEqual(lookup.call_count, 2)
+
+    def test_refresh_cannot_switch_between_two_approved_origins(self):
+        policy = dict(self.policy, approved_asns=[64496, 64497])
+        revision = self.helper.revision(policy)
+        request = dict(self.request, policy_revision=revision,
+                       attempt=dict(self.request['attempt'], policy_revision=revision))
+        short = dict(route(), expiry=stamp(6), cached=True)
+        changed = dict(route(), data=dict(short['data'], asns=[{'asn': 64497}]))
+        with patch.object(self.helper, 'lookup', side_effect=[short, changed]) as lookup:
+            self.assertEqual(self.helper.respond(request, policy), {'error': 'route_invalid'})
+            self.assertEqual(lookup.call_args_list, [call(IP), call(IP, refresh=True)])
+
     def test_credential_validity_must_bound_evidence(self):
         request = dict(self.request, attempt=dict(self.request['attempt'],
                        credential_deadline=time.monotonic()+97))
@@ -218,7 +269,7 @@ class ExitApproval(unittest.TestCase):
     def test_timeout_and_short_cache_share_one_retry(self):
         with patch.object(self.helper, 'lookup', side_effect=[TimeoutError(), route()]) as lookup:
             self.assertTrue(self.helper.authorize(self.request, self.policy)['allowed'])
-            self.assertEqual(lookup.call_count, 2)
+            self.assertEqual(lookup.call_args_list, [call(IP), call(IP)])
         short = dict(route(), expiry=stamp(19), cached=True)
         for outcomes in ([short, TimeoutError()], [TimeoutError(), short]):
             with patch.object(self.helper, 'lookup', side_effect=outcomes) as lookup:
